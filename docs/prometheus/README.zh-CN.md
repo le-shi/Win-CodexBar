@@ -50,6 +50,8 @@ curl.exe -H "Authorization: Bearer %CODEXBAR_DASHBOARD_TOKEN%" http://YOUR_LAN_I
 
 ## 面板查询校验
 
+同一地址可由多个采集任务上报。节点列和趋势图例显示为 `job / instance`，重置卡和订阅日期分别按任务及节点匹配，避免把两个任务的余量和到期时间拼到同一行。
+
 节点和采集任务筛选使用 Prometheus 数据源默认插值 `${instance}`、`${job}`，由数据源同时处理正则和 PromQL 字符串的转义。不要在引号内改为通用 `${instance:regex}`、`${job:regex}`：Grafana 10.4.3 会为 IP 中的点生成单个反斜杠，导致 `unknown escape sequence`，单节点和“全部”筛选都可能失败。
 
 在仓库根目录运行 `python docs/grafana/test_queries.py`，验证单节点、多节点、全部节点和含点任务名的展开结果。此用例会先复现通用 `:regex` 格式的错误，再验证面板配置；发布前还应在实际 Grafana 中验证筛选和数据展示。

@@ -82,6 +82,22 @@ class DashboardQueriesTest(unittest.TestCase):
         with self.assertRaises(json.JSONDecodeError):
             json.loads(expanded[len('up{instance=~'):-1])
 
+    def test_tables_keep_scrape_identity(self):
+        """同一地址在两个抓取任务中出现时，聚合、回退和表连接都要隔离。"""
+        for dashboard in self.dashboards.values():
+            tables = {p["id"]: p for p in dashboard["panels"]}
+            for pid in (17, 19):
+                for target in tables[pid]["targets"]:
+                    expr = target["expr"]
+                    self.assertIn("max by (job, instance)", expr)
+                    self.assertNotIn("or on(instance)", expr)
+                    self.assertIn('\"node\", \" / \", \"job\", \"instance\"', expr)
+                    self.assertIn("max by (node)", expr)
+                fields = tables[pid]["transformations"][-1]["options"]
+                self.assertIn("node", fields["renameByName"])
+            self.assertEqual(tables[17]["transformations"][0]["options"]["byField"], "node")
+            self.assertIn("or on(job, instance)", tables[17]["targets"][1]["expr"])
+
     def test_subscription_table_only_shows_node_and_end(self):
         # 单查询直接整理节点和结束时间，不再连接开始时间或保留其列映射。
         panel = next(panel for panel in self.dashboard["panels"] if panel.get("title") == "Codex 订阅信息")
@@ -91,11 +107,11 @@ class DashboardQueriesTest(unittest.TestCase):
                         end_query.index("codexbar_subscription_renewal_timestamp_seconds"))
         self.assertLess(end_query.index("codexbar_subscription_renewal_timestamp_seconds"),
                         end_query.index("codexbar_subscription_period_end_timestamp_seconds"))
-        self.assertIn("or on(instance)", end_query)
+        self.assertIn("or on(job, instance)", end_query)
         self.assertNotIn("dates_from_id_token", end_query)
         self.assertEqual([step["id"] for step in panel["transformations"]], ["organize"])
         names = panel["transformations"][0]["options"]["renameByName"]
-        self.assertEqual(names, {"instance": "节点", "Value": "订阅结束时间"})
+        self.assertEqual(names, {"node": "节点", "Value": "订阅结束时间"})
         self.assertNotIn("订阅开始时间", json.dumps(panel, ensure_ascii=False))
         self.assertNotIn("codexbar_subscription_start_timestamp_seconds", end_query)
         self.assertIn("登录记录可能滞后", panel["description"])
@@ -120,7 +136,7 @@ class EnglishDashboardTest(unittest.TestCase):
         subscription = next(panel for panel in english["panels"] if panel["id"] == 19)
         self.assertEqual(subscription["title"], "Codex Subscription")
         self.assertEqual(subscription["transformations"][0]["options"]["renameByName"],
-                         {"instance": "Node", "Value": "Subscription end"})
+                         {"node": "Node", "Value": "Subscription end"})
         self.assertEqual(subscription["fieldConfig"]["overrides"][0]["matcher"]["options"],
                          "Subscription end")
         self.assertEqual(subscription["targets"],

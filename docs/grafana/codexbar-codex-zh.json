@@ -514,7 +514,7 @@
           "editorMode": "code",
           "expr": "codexbar_quota_${window:raw}_remaining_ratio{job=~\"${job}\",instance=~\"${instance}\",provider=\"codex\"} * 100",
           "instant": true,
-          "legendFormat": "{{instance}}",
+          "legendFormat": "{{job}} / {{instance}}",
           "range": false,
           "refId": "A"
         }
@@ -605,7 +605,7 @@
           "editorMode": "code",
           "expr": "codexbar_quota_${window:raw}_remaining_ratio{job=~\"${job}\",instance=~\"${instance}\",provider=\"codex\"} * 100",
           "hide": false,
-          "legendFormat": "{{instance}} 剩余",
+          "legendFormat": "{{job}} / {{instance}} 剩余",
           "range": true,
           "refId": "A"
         }
@@ -726,7 +726,7 @@
       "targets": [
         {
           "editorMode": "code",
-          "expr": "max by (instance) (codexbar_reset_credits_available{job=~\"${job}\",instance=~\"${instance}\",provider=\"codex\"})",
+          "expr": "max by (node) (label_join(max by (job, instance) (codexbar_reset_credits_available{job=~\"${job}\",instance=~\"${instance}\",provider=\"codex\"}), \"node\", \" / \", \"job\", \"instance\"))",
           "format": "table",
           "instant": true,
           "legendFormat": "可用张数",
@@ -735,7 +735,7 @@
         },
         {
           "editorMode": "code",
-          "expr": "(max by (instance) (codexbar_reset_credits_next_expiry_timestamp_seconds{job=~\"${job}\",instance=~\"${instance}\",provider=\"codex\"}) * 1000) or on(instance) (max by (instance) (codexbar_reset_credits_available{job=~\"${job}\",instance=~\"${instance}\",provider=\"codex\"}) * 0)",
+          "expr": "max by (node) (label_join((max by (job, instance) (codexbar_reset_credits_next_expiry_timestamp_seconds{job=~\"${job}\",instance=~\"${instance}\",provider=\"codex\"}) * 1000) or on(job, instance) (max by (job, instance) (codexbar_reset_credits_available{job=~\"${job}\",instance=~\"${instance}\",provider=\"codex\"}) * 0), \"node\", \" / \", \"job\", \"instance\"))",
           "format": "table",
           "instant": true,
           "legendFormat": "最近到期",
@@ -748,7 +748,7 @@
         {
           "id": "joinByField",
           "options": {
-            "byField": "instance",
+            "byField": "node",
             "mode": "outer"
           }
         },
@@ -765,14 +765,14 @@
               "provider": true
             },
             "indexByName": {
-              "instance": 0,
+              "node": 0,
               "Value #A": 1,
               "Value #B": 2
             },
             "renameByName": {
               "Value #A": "可用张数",
               "Value #B": "最近到期",
-              "instance": "节点"
+              "node": "节点"
             }
           }
         }
@@ -850,7 +850,7 @@
       "targets": [
         {
           "editorMode": "code",
-          "expr": "codexbar_provider_up{job=~\"${job}\",instance=~\"${instance}\",provider=\"codex\"}",
+          "expr": "label_join(codexbar_provider_up{job=~\"${job}\",instance=~\"${instance}\",provider=\"codex\"}, \"instance\", \" / \", \"job\", \"instance\")",
           "format": "table",
           "instant": true,
           "legendFormat": "{{instance}} / {{provider}}",
@@ -965,7 +965,7 @@
         {
           "editorMode": "code",
           "expr": "clamp_min(codexbar_quota_${window:raw}_reset_timestamp_seconds{job=~\"${job}\",instance=~\"${instance}\",provider=\"codex\"} - time(), 0) / 86400",
-          "legendFormat": "{{instance}}",
+          "legendFormat": "{{job}} / {{instance}}",
           "range": true,
           "refId": "A"
         }
@@ -1040,7 +1040,7 @@
       "targets": [
         {
           "editorMode": "code",
-          "expr": "((max by (instance) (codexbar_subscription_expiry_timestamp_seconds{job=~\"${job}\",instance=~\"${instance}\",provider=\"codex\"}) or on(instance) max by (instance) (codexbar_subscription_renewal_timestamp_seconds{job=~\"${job}\",instance=~\"${instance}\",provider=\"codex\"}) or on(instance) max by (instance) (codexbar_subscription_period_end_timestamp_seconds{job=~\"${job}\",instance=~\"${instance}\",provider=\"codex\"})) * 1000) or on(instance) (max by (instance) (codexbar_provider_up{job=~\"${job}\",instance=~\"${instance}\",provider=\"codex\"}) * 0)",
+          "expr": "max by (node) (label_join(((max by (job, instance) (codexbar_subscription_expiry_timestamp_seconds{job=~\"${job}\",instance=~\"${instance}\",provider=\"codex\"}) or on(job, instance) max by (job, instance) (codexbar_subscription_renewal_timestamp_seconds{job=~\"${job}\",instance=~\"${instance}\",provider=\"codex\"}) or on(job, instance) max by (job, instance) (codexbar_subscription_period_end_timestamp_seconds{job=~\"${job}\",instance=~\"${instance}\",provider=\"codex\"})) * 1000) or on(job, instance) (max by (job, instance) (codexbar_provider_up{job=~\"${job}\",instance=~\"${instance}\",provider=\"codex\"}) * 0), \"node\", \" / \", \"job\", \"instance\"))",
           "format": "table",
           "instant": true,
           "legendFormat": "订阅结束时间",
@@ -1061,11 +1061,11 @@
               "provider": true
             },
             "indexByName": {
-              "instance": 0,
+              "node": 0,
               "Value": 1
             },
             "renameByName": {
-              "instance": "节点",
+              "node": "节点",
               "Value": "订阅结束时间"
             }
           }
@@ -1135,7 +1135,7 @@
               "editorMode": "code",
               "expr": "codexbar_cost_today_usd{job=~\"${job}\",instance=~\"${instance}\",provider=\"codex\"}",
               "instant": true,
-              "legendFormat": "{{instance}} 今日",
+              "legendFormat": "{{job}} / {{instance}} 今日",
               "range": false,
               "refId": "A"
             },
@@ -1143,7 +1143,7 @@
               "editorMode": "code",
               "expr": "codexbar_cost_last_30_days_usd{job=~\"${job}\",instance=~\"${instance}\",provider=\"codex\"}",
               "instant": true,
-              "legendFormat": "{{instance}} 近 30 天",
+              "legendFormat": "{{job}} / {{instance}} 近 30 天",
               "range": false,
               "refId": "B"
             }
@@ -1191,7 +1191,7 @@
           "targets": [
             {
               "editorMode": "code",
-              "expr": "label_replace(codexbar_snapshot_schema_version{job=~\"${job}\",instance=~\"${instance}\"}, \"metric\", \"数据结构版本\", \"\", \"\") or label_replace(codexbar_snapshot_generated_timestamp_seconds{job=~\"${job}\",instance=~\"${instance}\"}, \"metric\", \"指标生成时间\", \"\", \"\") or label_replace(codexbar_snapshot_stale_after_seconds{job=~\"${job}\",instance=~\"${instance}\"}, \"metric\", \"指标过期阈值\", \"\", \"\")",
+              "expr": "label_join(label_replace(codexbar_snapshot_schema_version{job=~\"${job}\",instance=~\"${instance}\"}, \"metric\", \"数据结构版本\", \"\", \"\") or label_replace(codexbar_snapshot_generated_timestamp_seconds{job=~\"${job}\",instance=~\"${instance}\"}, \"metric\", \"指标生成时间\", \"\", \"\") or label_replace(codexbar_snapshot_stale_after_seconds{job=~\"${job}\",instance=~\"${instance}\"}, \"metric\", \"指标过期阈值\", \"\", \"\"), \"instance\", \" / \", \"job\", \"instance\")",
               "instant": true,
               "legendFormat": "{{instance}} / {{metric}}",
               "range": false,
@@ -1266,7 +1266,7 @@
           "targets": [
             {
               "editorMode": "code",
-              "expr": "label_replace(codexbar_provider_up{job=~\"${job}\",instance=~\"${instance}\",provider=\"codex\"}, \"metric\", \"采集状态\", \"\", \"\") or label_replace(codexbar_provider_data_age_seconds{job=~\"${job}\",instance=~\"${instance}\",provider=\"codex\"}, \"metric\", \"数据年龄\", \"\", \"\") or label_replace(codexbar_provider_updated_timestamp_seconds{job=~\"${job}\",instance=~\"${instance}\",provider=\"codex\"}, \"metric\", \"数据更新时间\", \"\", \"\")",
+              "expr": "label_join(label_replace(codexbar_provider_up{job=~\"${job}\",instance=~\"${instance}\",provider=\"codex\"}, \"metric\", \"采集状态\", \"\", \"\") or label_replace(codexbar_provider_data_age_seconds{job=~\"${job}\",instance=~\"${instance}\",provider=\"codex\"}, \"metric\", \"数据年龄\", \"\", \"\") or label_replace(codexbar_provider_updated_timestamp_seconds{job=~\"${job}\",instance=~\"${instance}\",provider=\"codex\"}, \"metric\", \"数据更新时间\", \"\", \"\"), \"instance\", \" / \", \"job\", \"instance\")",
               "instant": true,
               "legendFormat": "{{instance}} / {{provider}} / {{metric}}",
               "range": false,
