@@ -1,6 +1,6 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
-import { expectedUsd } from "../../../test/spendExpectations";
+import { usdText } from "../../../test/spendExpectations";
 
 import type { LocaleKey } from "../../../i18n/keys";
 import type { SpendModelCurrencyGroup } from "../../../types/bridge";
@@ -29,8 +29,11 @@ function group(count: number, overrides: Partial<SpendModelCurrencyGroup> = {}):
 
 describe("UsageSpendModelRanking", () => {
   it("formats shares and keeps small shares visible", () => {
-    expect(spendModelShareText(0.6)).toBe("60%");
-    expect(spendModelShareText(0.004)).toBe("0.4%");
+    // 断言百分比精度，保留当地的小数点和百分号间距。
+    expect(spendModelShareText(0.6)).toBe(new Intl.NumberFormat(undefined, { style: "percent" }).format(0.6));
+    expect(spendModelShareText(0.004)).toBe(
+      new Intl.NumberFormat(undefined, { style: "percent", minimumFractionDigits: 1 }).format(0.004),
+    );
   });
 
   it("collapses long lists to the Rust-provided count and expands on demand", () => {
@@ -67,7 +70,7 @@ describe("UsageSpendModelRanking", () => {
         t={t}
       />,
     );
-    expect(screen.getByText(expectedUsd(1.5))).toBeTruthy();
+    expect(screen.getByText(...usdText(1.5))).toBeTruthy();
     expect(screen.getByText("500 UsageSpendTokens")).toBeTruthy();
     expect(screen.getByText("—")).toBeTruthy();
   });

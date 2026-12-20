@@ -1,6 +1,6 @@
 import { render, screen } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { expectedUsd } from "../test/spendExpectations";
+import { usdText } from "../test/spendExpectations";
 
 const tauriMocks = vi.hoisted(() => ({
   getCachedProviders: vi.fn(),
@@ -174,8 +174,8 @@ describe("TrayPanel History window", () => {
     expect(await screen.findByText("OverviewSpendPeriodTitle")).toHaveClass(
       "overview-spend__heading",
     );
-    expect(screen.getByText(expectedUsd(9))).toHaveClass("overview-spend__total");
-    expect(screen.queryByText(expectedUsd(2))).not.toBeInTheDocument();
+    expect(screen.getByText(...usdText(9))).toHaveClass("overview-spend__total");
+    expect(screen.queryByText(...usdText(2))).not.toBeInTheDocument();
     // The scan carries no explicit window: the backend resolves the saved one.
     expect(tauriMocks.getUsageSpendSummary).toHaveBeenCalledWith();
   });

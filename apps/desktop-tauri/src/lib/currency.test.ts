@@ -37,10 +37,14 @@ describe("preferred currency display", () => {
         currency: code,
       }).format(10 * rate);
       expect(formatDisplayCurrency(10, "USD", code, RATES)).toBe(expected);
-      // Round trip back through the pivot.
-      expect(formatDisplayCurrency(10 * rate, code, "USD", RATES)).toMatch(/10(\.00)?$/);
+      // 换回美元后精确比较本地金额，兼容小数逗号和后置货币符号。
+      expect(formatDisplayCurrency(10 * rate, code, "USD", RATES)).toBe(
+        new Intl.NumberFormat(undefined, { style: "currency", currency: "USD" }).format(10),
+      );
     }
-    expect(formatDisplayCurrency(10, "EUR", "SEK", RATES)).toMatch(/107\.7/);
+    expect(formatDisplayCurrency(10, "EUR", "SEK", RATES)).toBe(
+      new Intl.NumberFormat(undefined, { style: "currency", currency: "SEK" }).format(107.7),
+    );
   });
 
   it("formats zero-decimal currencies without fractional units", () => {

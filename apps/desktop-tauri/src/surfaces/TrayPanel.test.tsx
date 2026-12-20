@@ -8,7 +8,7 @@ import {
   within,
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { expectedUsd } from "../test/spendExpectations";
+import { expectedUsd, usdText } from "../test/spendExpectations";
 
 const tauriMocks = vi.hoisted(() => ({
   getCachedProviders: vi.fn(),
@@ -650,15 +650,15 @@ describe("TrayPanel provider grid", () => {
     });
     tauriMocks.getUsageSpendSummary.mockResolvedValue(summary(70.31));
     renderTrayPanel([provider("codex", "Codex", 35)]);
-    expect(await screen.findByText(expectedUsd(70.31))).toBeInTheDocument();
+    expect(await screen.findByText(...usdText(70.31))).toBeInTheDocument();
     const initialReads = tauriMocks.getUsageSpendSummary.mock.calls.length;
     tauriMocks.getUsageSpendSummary.mockResolvedValue(summary(71.08));
     act(() => {
       emitEvent("provider-updated", provider("codex", "Codex", 36));
       emitEvent("provider-updated", provider("codex", "Codex", 37));
     });
-    expect(await screen.findByText(expectedUsd(71.08))).toBeInTheDocument();
-    expect(screen.queryByText(expectedUsd(70.31))).not.toBeInTheDocument();
+    expect(await screen.findByText(...usdText(71.08))).toBeInTheDocument();
+    expect(screen.queryByText(...usdText(70.31))).not.toBeInTheDocument();
     expect(tauriMocks.getUsageSpendSummary).toHaveBeenCalledTimes(initialReads + 1);
   });
 
@@ -672,7 +672,7 @@ describe("TrayPanel provider grid", () => {
     });
     tauriMocks.getUsageSpendSummary.mockResolvedValue(summary(70.31));
     renderTrayPanel([provider("codex", "Codex", 35)]);
-    expect(await screen.findByText(expectedUsd(70.31))).toBeInTheDocument();
+    expect(await screen.findByText(...usdText(70.31))).toBeInTheDocument();
     const initialReads = tauriMocks.getUsageSpendSummary.mock.calls.length;
     let resolveOld!: (value: ReturnType<typeof summary>) => void;
     tauriMocks.getUsageSpendSummary.mockImplementationOnce(
@@ -681,10 +681,10 @@ describe("TrayPanel provider grid", () => {
     act(() => emitEvent("provider-updated", provider("codex", "Codex", 36)));
     await waitFor(() => expect(tauriMocks.getUsageSpendSummary).toHaveBeenCalledTimes(initialReads + 1));
     act(() => emitEvent("provider-updated", provider("codex", "Codex", 37)));
-    expect(await screen.findByText(expectedUsd(71.08))).toBeInTheDocument();
+    expect(await screen.findByText(...usdText(71.08))).toBeInTheDocument();
     await act(async () => resolveOld(summary(70.50)));
-    expect(screen.getByText(expectedUsd(71.08))).toBeInTheDocument();
-    expect(screen.queryByText(expectedUsd(70.5))).not.toBeInTheDocument();
+    expect(screen.getByText(...usdText(71.08))).toBeInTheDocument();
+    expect(screen.queryByText(...usdText(70.5))).not.toBeInTheDocument();
   });
 
   it("dismisses the tray panel on unmodified Escape", async () => {
