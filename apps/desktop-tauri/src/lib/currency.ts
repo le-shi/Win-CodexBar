@@ -55,10 +55,17 @@ export function formatDisplayCurrency(
   const converted = convertCurrencyAmount(amount, source, preferred, rates);
   if (converted == null) return formatOriginal(amount, sourceLabel, sourceSymbol);
   try {
-    return new Intl.NumberFormat(undefined, {
+    const formatter = new Intl.NumberFormat(undefined, {
       style: "currency",
       currency: preferred,
-    }).format(converted);
+    });
+    // 同币种只替换来源明确提供的符号，保留本地分组、正负号和日元等币种的精度。
+    if (source === preferred && sourceSymbol?.trim()) {
+      return formatter.formatToParts(converted)
+        .map((part) => part.type === "currency" ? sourceSymbol : part.value)
+        .join("");
+    }
+    return formatter.format(converted);
   } catch {
     return `${converted.toFixed(2)} ${preferred}`;
   }

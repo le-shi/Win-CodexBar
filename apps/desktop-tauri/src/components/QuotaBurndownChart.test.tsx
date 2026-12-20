@@ -76,8 +76,10 @@ describe("QuotaBurndownChart", () => {
       />,
     );
     const axis = document.querySelector(".quota-burndown-chart__axis");
-    // A 7-day window: boundary labels include a month name.
-    expect(axis?.textContent).toMatch(/Sep/);
+    // 周窗口必须在两端都显示本地日期，中文月份和跨日时区也应匹配。
+    const date = new Intl.DateTimeFormat(undefined, { weekday: "short", month: "short", day: "numeric" });
+    expect(axis?.querySelector('[data-boundary="start"]')?.textContent).toContain(date.format(new Date(start)));
+    expect(axis?.querySelector('[data-boundary="reset"]')?.textContent).toContain(date.format(new Date(reset)));
   });
 
   it("renders nothing without samples or a valid window span", () => {

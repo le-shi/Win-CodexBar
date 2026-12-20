@@ -1,5 +1,6 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { expectedUsd } from "../../../test/spendExpectations";
 
 const tauriMocks = vi.hoisted(() => ({
   getUsageSpendSummary: vi.fn(),
@@ -167,7 +168,7 @@ describe("UsageSpendTab", () => {
     const usd = screen.getByText("USD").closest(".usage-spend__currency") as HTMLElement;
     const cny = screen.getByText("CNY").closest(".usage-spend__currency") as HTMLElement;
 
-    expect(stat("Estimated spend", usd)).toBe("$12.50");
+    expect(stat("Estimated spend", usd)).toBe(expectedUsd(12.5));
     expect(stat("Tracked tokens", usd)).toBe("3K");
     expect(stat("Sources", usd)).toBe("2");
     expect(stat("Sources", cny)).toBe("1");
@@ -177,7 +178,7 @@ describe("UsageSpendTab", () => {
     const set = renderTab({ spendDashboardHiddenSourceIds: ["claude"] });
     await screen.findByText("USD");
     const usd = screen.getByText("USD").closest(".usage-spend__currency") as HTMLElement;
-    expect(stat("Estimated spend", usd)).toBe("$9.00");
+    expect(stat("Estimated spend", usd)).toBe(expectedUsd(9));
     expect(stat("Sources", usd)).toBe("1");
 
     // The hidden source stays in the filter, unchecked, so it can be shown again.
@@ -215,7 +216,7 @@ describe("UsageSpendTab", () => {
     const panel = await screen.findByTestId("spend-trend");
     expect(within(panel).getByTestId("spend-trend-source-codex")).toBeTruthy();
     expect(within(panel).queryByTestId("spend-trend-source-claude")).toBeNull();
-    expect(within(panel).getByTestId("spend-trend-summary").textContent).toContain("$9.00");
+    expect(within(panel).getByTestId("spend-trend-summary").textContent).toContain(expectedUsd(9));
   });
 
   it("blanks the Codex detail when Codex is hidden", async () => {

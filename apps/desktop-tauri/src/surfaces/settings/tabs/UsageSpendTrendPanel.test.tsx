@@ -1,5 +1,6 @@
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
+import { expectedSpendDate, expectedUsd } from "../../../test/spendExpectations";
 import type { LocaleKey } from "../../../i18n/keys";
 import { dayKey, dayOrdinal } from "../../../lib/spendTrendModel";
 import type { SpendTrend, SpendTrendHourlyDay } from "../../../types/bridge";
@@ -66,16 +67,16 @@ describe("UsageSpendTrendPanel", () => {
     render(<UsageSpendTrendPanel trend={trend()} t={t} />);
     const summary = screen.getByTestId("spend-trend-summary");
     expect(summary.textContent).toContain("UsageSpendTrendRecorded");
-    expect(summary.textContent).toContain("$8.00");
+    expect(summary.textContent).toContain(expectedUsd(8));
     expect(summary.textContent).toContain("UsageSpendTrendHighest");
-    expect(summary.textContent).toContain("Mar 29, 2026 · $5.00");
+    expect(summary.textContent).toContain(`${expectedSpendDate("2026-03-29")} · ${expectedUsd(5)}`);
     expect(screen.getByTestId("spend-trend-scope").textContent).toContain("UsageSpendTrendGroupDaily");
 
     const inspector = screen.getByTestId("spend-trend-inspection");
     expect((within(inspector).getByTestId("spend-trend-inspection-picker") as HTMLSelectElement).value).toBe(
       String(dayOrdinal("2026-03-29")),
     );
-    expect(inspector.textContent).toContain("Codex$5.00");
+    expect(inspector.textContent).toContain(`Codex${expectedUsd(5)}`);
     expect(within(inspector).queryByTestId("spend-trend-inspection-details")).toBeNull();
   });
 
@@ -85,9 +86,9 @@ describe("UsageSpendTrendPanel", () => {
       target: { value: String(dayOrdinal("2026-03-10")) },
     });
     const inspector = screen.getByTestId("spend-trend-inspection");
-    expect(inspector.textContent).toContain("Claude$2.00");
-    expect(inspector.textContent).toContain("Codex$1.00");
-    expect(inspector.textContent).toContain("$3.00");
+    expect(inspector.textContent).toContain(`Claude${expectedUsd(2)}`);
+    expect(inspector.textContent).toContain(`Codex${expectedUsd(1)}`);
+    expect(inspector.textContent).toContain(expectedUsd(3));
   });
 
   it("reads 'No data available' when the pointer is over a slot without spend", () => {
@@ -106,12 +107,12 @@ describe("UsageSpendTrendPanel", () => {
     expect(claude.getAttribute("aria-pressed")).toBe("true");
     expect(claude.className).toContain("is-selected");
     expect(codex.className).toContain("is-dimmed");
-    expect(screen.getByTestId("spend-trend-summary").textContent).toContain("$2.00");
+    expect(screen.getByTestId("spend-trend-summary").textContent).toContain(expectedUsd(2));
 
     fireEvent.click(claude);
     expect(claude.getAttribute("aria-pressed")).toBe("false");
     expect(codex.className).not.toContain("is-dimmed");
-    expect(screen.getByTestId("spend-trend-summary").textContent).toContain("$8.00");
+    expect(screen.getByTestId("spend-trend-summary").textContent).toContain(expectedUsd(8));
   });
 
   it("draws weeks for a long range, drills a week to its days and returns to the overview", () => {
@@ -132,11 +133,13 @@ describe("UsageSpendTrendPanel", () => {
       />,
     );
     expect(screen.getByTestId("spend-trend-scope").textContent).toContain("UsageSpendTrendGroupWeekly");
-    expect(screen.getByTestId("spend-trend-summary").textContent).toContain("Jun 1, 2026 – Jun 7, 2026 · $10.00");
+    // 校验完整的周起止日和汇总金额，不依赖英文月份。
+    const range = `${expectedSpendDate("2026-06-01")} – ${expectedSpendDate("2026-06-07")}`;
+    expect(screen.getByTestId("spend-trend-summary").textContent).toContain(`${range} · ${expectedUsd(10)}`);
 
     fireEvent.click(screen.getByTestId("spend-trend-inspection-details"));
     const scope = screen.getByTestId("spend-trend-scope").textContent ?? "";
-    expect(scope).toContain("Jun 1, 2026 – Jun 7, 2026");
+    expect(scope).toContain(range);
     expect(scope).toContain("UsageSpendTrendGroupDaily");
     expect(screen.getAllByRole("option").length).toBeGreaterThan(0);
 
@@ -155,7 +158,9 @@ describe("UsageSpendTrendPanel", () => {
     expect(zone.getAttribute("aria-label")).toBe("UsageSpendTrendTimeZone: UTC+01:00 → UTC+02:00");
     expect(zone.getAttribute("title")).toBe("Europe/Berlin");
     expect(screen.getByTestId("spend-trend-summary").textContent).toContain("UsageSpendTrendRecordedHourly");
-    expect(screen.getByTestId("spend-trend-summary").textContent).toContain("Mar 29, 2026 · 04:00 UTC+02:00 · $2.00");
+    expect(screen.getByTestId("spend-trend-summary").textContent).toContain(
+      `${expectedSpendDate("2026-03-29")} · 04:00 UTC+02:00 · ${expectedUsd(2)}`,
+    );
     expect(screen.getByTestId("spend-trend-chart").getAttribute("aria-description")).toBe(
       "UsageSpendTrendHourlySummary",
     );

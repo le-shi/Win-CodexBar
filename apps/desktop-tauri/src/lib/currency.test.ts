@@ -57,7 +57,19 @@ describe("preferred currency display", () => {
   });
 
   it("prefers the source symbol when both codes match", () => {
-    expect(formatDisplayCurrency(4.25, "USD", "USD", RATES, "$")).toBe("$4.25");
+    // 自定义符号与系统默认值不同，英文环境也能检查同币种分支。
+    const usd = new Intl.NumberFormat(undefined, { style: "currency", currency: "USD" });
+    const symbol = usd.formatToParts(4.25).find((part) => part.type === "currency")!.value;
+    expect(formatDisplayCurrency(4.25, "USD", "USD", RATES, "$")).toBe(usd.format(4.25).replace(symbol, "$"));
+    expect(formatDisplayCurrency(4.25, " usd ", "USD", RATES, "USD ")).toBe(usd.format(4.25).replace(symbol, "USD "));
+    expect(formatDisplayCurrency(4.25, "USD", "USD", RATES)).toBe(usd.format(4.25));
+    // 无小数的货币也要保留负数和千位分隔，换币后不能复用来源符号。
+    const jpy = new Intl.NumberFormat(undefined, { style: "currency", currency: "JPY" });
+    const yen = jpy.formatToParts(-1234).find((part) => part.type === "currency")!.value;
+    expect(formatDisplayCurrency(-1234, "JPY", "JPY", RATES, "JP¥")).toBe(jpy.format(-1234).replace(yen, "JP¥"));
+    expect(formatDisplayCurrency(4.25, "USD", "EUR", RATES, "USD ")).toBe(
+      new Intl.NumberFormat(undefined, { style: "currency", currency: "EUR" }).format(4.25 * RATES.EUR),
+    );
   });
 
   it("sums only converted overview rows and reports incomplete coverage", () => {

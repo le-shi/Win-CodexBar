@@ -1,5 +1,6 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
+import { expectedUsd } from "../../../test/spendExpectations";
 
 import type { LocaleKey } from "../../../i18n/keys";
 import type { SpendModelCurrencyGroup } from "../../../types/bridge";
@@ -66,7 +67,7 @@ describe("UsageSpendModelRanking", () => {
         t={t}
       />,
     );
-    expect(screen.getByText("$1.50")).toBeTruthy();
+    expect(screen.getByText(expectedUsd(1.5))).toBeTruthy();
     expect(screen.getByText("500 UsageSpendTokens")).toBeTruthy();
     expect(screen.getByText("—")).toBeTruthy();
   });
