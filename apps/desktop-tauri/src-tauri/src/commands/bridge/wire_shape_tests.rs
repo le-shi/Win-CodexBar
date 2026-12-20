@@ -10,7 +10,9 @@ use super::throughput::{
     ProviderThroughputSnapshot, ThroughputMinuteSnapshot, ThroughputModelSnapshot,
 };
 use super::*;
-use codexbar::core::{IconLane, ProviderStateKind, WayfinderRouteSummary, WayfinderUsageSnapshot};
+use codexbar::core::{
+    IconLane, PlanSource, ProviderStateKind, WayfinderRouteSummary, WayfinderUsageSnapshot,
+};
 
 fn block() -> MonthlyLimitBlockSnapshot {
     MonthlyLimitBlockSnapshot {
@@ -30,6 +32,7 @@ fn full_window(used_percent: f64) -> RateWindowSnapshot {
         description_is_detail: true,
         reset_regenerates: true,
         hidden_on_card: true,
+        is_placeholder: true,
         reserve_percent: Some(12.0),
         reserve_description: Some("12% in reserve".to_string()),
         reserve_will_last_to_reset: true,
@@ -54,6 +57,7 @@ fn full_window(used_percent: f64) -> RateWindowSnapshot {
 fn full_snapshot() -> ProviderUsageSnapshot {
     ProviderUsageSnapshot {
         tertiary_label: Some("monthly".to_string()),
+        tertiary_label_key: Some("monthlyLabel".to_string()),
         provider_id: "codex".to_string(),
         display_name: "Codex".to_string(),
         primary: full_window(25.0),
@@ -87,6 +91,7 @@ fn full_snapshot() -> ProviderUsageSnapshot {
                 total: 500.0,
             }),
         }],
+        balance_text: None,
         cost: Some(CostSnapshotBridge {
             used: 12.5,
             limit: Some(100.0),
@@ -111,6 +116,7 @@ fn full_snapshot() -> ProviderUsageSnapshot {
             title_key: Some("costTitle".to_string()),
         }),
         plan_name: Some("Pro".to_string()),
+        plan_observation: None,
         account_email: Some("user@example.com".to_string()),
         account_label: Some("Work".to_string()),
         subscription: Some(SubscriptionMetadataSnapshot {
@@ -136,6 +142,7 @@ fn full_snapshot() -> ProviderUsageSnapshot {
         }),
         pace_authoritative: false,
         quota_estimated: true,
+        quota_refresh_failed: true,
         account_organization: Some("Acme".to_string()),
         tray_status_label: Some("25% used".to_string()),
         fetch_duration_ms: Some(1234),
@@ -292,4 +299,14 @@ fn full_usage_presentation_wire_shape() {
         &presentation,
         include_str!("fixtures/usage_presentation_full.json"),
     );
+}
+
+#[test]
+fn plan_observation_is_never_serialized_to_the_frontend() {
+    let mut snapshot = full_snapshot();
+    snapshot.plan_observation =
+        ProviderPlanObservation::new(Some("pro"), PlanSource::UsageResponse, chrono::Utc::now());
+    let value = serde_json::to_value(&snapshot).unwrap();
+    assert!(value.get("planObservation").is_none());
+    assert!(value.get("plan_observation").is_none());
 }

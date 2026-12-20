@@ -32,6 +32,8 @@ pub struct SettingsUpdate {
     pub predictive_pace_warning_enabled: Option<bool>,
     pub predictive_pace_warning_lead_hours: Option<u16>,
     pub limit_reset_notifications_enabled: Option<bool>,
+    pub codex_reset_credit_expiry_notifications_enabled: Option<bool>,
+    pub upcoming_reset_notifications_enabled: Option<bool>,
     pub credential_expiry_notifications_enabled: Option<bool>,
     pub session_quota_notifications_enabled: Option<bool>,
     pub show_pace: Option<bool>,
@@ -111,11 +113,19 @@ pub struct SettingsUpdate {
     /// empty list clears it.
     #[serde(rename = "openAiModelRateLimits")]
     pub openai_model_rate_limits: Option<Vec<ModelRateLimitSnapshot>>,
+    /// OpenAI API: organization for the legacy balance request; `""` clears it.
+    #[serde(rename = "openAiOrganizationId")]
+    pub openai_organization_id: Option<String>,
+    /// WorkBuddy: User-Agent sent with manual cookies, saved as typed; `""` clears it.
+    #[serde(rename = "workBuddyUserAgent")]
+    pub workbuddy_user_agent: Option<String>,
     pub disable_keychain_access: Option<bool>,
     /// Map of provider CLI name → metric preference label.
     pub provider_metrics: Option<std::collections::HashMap<String, String>>,
     /// Map of provider CLI name → stable raw usage-item IDs hidden in the UI.
     pub provider_hidden_usage_item_ids: Option<std::collections::HashMap<String, Vec<String>>>,
+    /// Map of provider CLI name → accent color `#RRGGBB`; `null` clears the override.
+    pub provider_accent_colors: Option<std::collections::HashMap<String, Option<String>>>,
     pub float_bar_enabled: Option<bool>,
     pub float_bar_opacity: Option<u8>,
     pub float_bar_scale: Option<u8>,
@@ -127,6 +137,7 @@ pub struct SettingsUpdate {
     pub float_bar_show_reset_inline: Option<bool>,
     pub float_bar_show_cost: Option<bool>,
     pub float_bar_show_weekly: Option<bool>,
+    pub float_bar_use_provider_order: Option<bool>,
     pub promote_tray_icon: Option<bool>,
     pub claude_daily_routines_usage_visible: Option<bool>,
     pub alibaba_token_plan_region: Option<String>,
@@ -155,6 +166,8 @@ impl SettingsUpdate {
             || self.claude_allow_reading_claude_code_credentials.is_some()
             || self.codex_openai_web_extras.is_some()
             || self.openai_live_usage_enabled.is_some()
+            || self.openai_organization_id.is_some()
+            || self.workbuddy_user_agent.is_some()
             || self.codex_external_oauth_sources_allowed.is_some()
             || self.alibaba_token_plan_region.is_some()
             || self.copilot_seat_credit_entitlement.is_some()
@@ -218,6 +231,7 @@ impl SettingsUpdate {
             || self.overview_layout.is_some()
             || self.provider_metrics.is_some()
             || self.provider_hidden_usage_item_ids.is_some()
+            || self.provider_accent_colors.is_some()
             || self.provider_quota_warnings.is_some()
             || self.preferred_currency_code.is_some()
             || self.codex_spark_usage_visible.is_some()
@@ -255,6 +269,12 @@ impl SettingsUpdate {
     ) -> Result<Self, String> {
         if let Some(v) = self.openai_live_usage_enabled {
             settings.set_live_usage_enabled(ProviderId::OpenAIApi, v);
+        }
+        if let Some(v) = self.openai_organization_id.as_deref() {
+            settings.set_organization_id(ProviderId::OpenAIApi, v);
+        }
+        if let Some(v) = self.workbuddy_user_agent.as_deref() {
+            settings.set_manual_user_agent(ProviderId::WorkBuddy, v);
         }
         if let Some(rows) = self.openai_model_rate_limits.as_deref() {
             let limits = super::openai_live::validated_model_rate_limits(rows)?;
@@ -338,6 +358,9 @@ impl SettingsUpdate {
         }
         if let Some(values) = self.provider_hidden_usage_item_ids.clone() {
             apply_provider_hidden_usage_item_ids(settings, values);
+        }
+        if let Some(values) = self.provider_accent_colors.clone() {
+            apply_provider_accent_colors(settings, values);
         }
         self
     }
@@ -508,6 +531,12 @@ impl SettingsUpdate {
         if let Some(v) = self.limit_reset_notifications_enabled {
             settings.limit_reset_notifications_enabled = v;
         }
+        if let Some(v) = self.codex_reset_credit_expiry_notifications_enabled {
+            settings.codex_reset_credit_expiry_notifications_enabled = v;
+        }
+        if let Some(v) = self.upcoming_reset_notifications_enabled {
+            settings.upcoming_reset_notifications_enabled = v;
+        }
         if let Some(v) = self.credential_expiry_notifications_enabled {
             settings.credential_expiry_notifications_enabled = v;
         }
@@ -666,6 +695,7 @@ impl SettingsUpdate {
             show_reset_inline: self.float_bar_show_reset_inline,
             show_cost: self.float_bar_show_cost,
             show_weekly: self.float_bar_show_weekly,
+            use_provider_order: self.float_bar_use_provider_order,
         }
     }
 
@@ -773,6 +803,32 @@ fn apply_provider_hidden_usage_item_ids(
             settings.set_hidden_usage_item_ids(provider_id, ids);
         }
     }
+}
+
+fn apply_provider_accent_colors(
+    settings: &mut Settings,
+    values: std::collections::HashMap<String, Option<String>>,
+) {
+    for (provider, color) in values {
+        let Ok(provider_id) = super::parse_provider_arg(&provider) else {
+            continue;
+        };
+        match color {
+            None => settings.set_accent_color(provider_id, None::<String>),
+            Some(hex) if is_valid_accent_hex(&hex) => {
+                settings.set_accent_color(provider_id, Some(hex));
+            }
+            Some(_) => {
+                tracing::warn!(provider = %provider, "ignoring accent color that is not #RRGGBB");
+            }
+        }
+    }
+}
+
+fn is_valid_accent_hex(value: &str) -> bool {
+    value
+        .strip_prefix('#')
+        .is_some_and(|hex| hex.len() == 6 && hex.chars().all(|c| c.is_ascii_hexdigit()))
 }
 
 fn parse_tray_icon_mode(s: &str) -> Option<TrayIconMode> {
@@ -931,3 +987,163 @@ pub async fn update_settings(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod properties {
+    use super::*;
+    use proptest::prelude::*;
+
+    /// Hex digits only, any case — the alphabet of a valid `#RRGGBB` body.
+    fn hex_digit_strategy() -> impl Strategy<Value = char> {
+        prop_oneof![
+            4 => proptest::char::range('0', '9'),
+            3 => proptest::char::range('a', 'f'),
+            3 => proptest::char::range('A', 'F'),
+        ]
+    }
+
+    /// Characters that can never appear in a valid `#RRGGBB` body.
+    fn non_hex_char_strategy() -> impl Strategy<Value = char> {
+        prop_oneof![
+            3 => proptest::char::range('g', 'z'),
+            2 => proptest::char::range('G', 'Z'),
+            1 => Just('#'),
+            1 => Just(' '),
+            1 => Just('.'),
+            1 => Just('_'),
+        ]
+    }
+
+    /// `(color, expect_stored)`: `#` plus exactly six hex digits is the only
+    /// shape `apply_provider_accent_colors` stores.
+    fn accent_case_strategy() -> impl Strategy<Value = (String, bool)> {
+        prop_oneof![
+            // "#RRGGBB" with mixed-case hex digits: always stored verbatim.
+            3 => (
+                Just('#'),
+                prop::collection::vec(hex_digit_strategy(), 6),
+            )
+                .prop_map(|(hash, digits)| {
+                    (
+                        format!("{hash}{}", digits.into_iter().collect::<String>()),
+                        true,
+                    )
+                }),
+            // Six hex digits without the '#': rejected.
+            1 => prop::collection::vec(hex_digit_strategy(), 6)
+                .prop_map(|digits| (digits.into_iter().collect(), false)),
+            // '#' plus a wrong digit count: only exactly six is stored.
+            2 => prop::collection::vec(hex_digit_strategy(), 0..=8)
+                .prop_map(|digits| {
+                    let color = format!("#{}", digits.into_iter().collect::<String>());
+                    // '#' is one byte and every digit is ASCII, so a byte
+                    // length of 7 means exactly six digits followed it.
+                    let valid = color.len() == 7;
+                    (color, valid)
+                }),
+            // Non-hex characters and stray text: rejected.
+            2 => prop::collection::vec(non_hex_char_strategy(), 0..=12)
+                .prop_map(|chars| (chars.into_iter().collect(), false)),
+        ]
+    }
+
+    /// A color that always passes validation, for seeding a stored override.
+    fn valid_accent_strategy() -> impl Strategy<Value = String> {
+        (Just('#'), prop::collection::vec(hex_digit_strategy(), 6))
+            .prop_map(|(hash, digits)| format!("{hash}{}", digits.into_iter().collect::<String>()))
+    }
+
+    /// Strings around the `#RRGGBB` shape: an optional `#` head, a run of hex
+    /// digits mixed with junk and non-ASCII characters, and a short tail.
+    fn accent_candidate_strategy() -> impl Strategy<Value = String> {
+        (
+            prop_oneof![
+                4 => Just("#".to_string()),
+                2 => Just(String::new()),
+                1 => Just("##".to_string()),
+                1 => Just(" #".to_string()),
+            ],
+            prop::collection::vec(
+                prop_oneof![
+                    4 => hex_digit_strategy(),
+                    2 => non_hex_char_strategy(),
+                    1 => proptest::char::range('\u{4e00}', '\u{9fff}'),
+                ],
+                0..=9,
+            ),
+            prop::collection::vec(non_hex_char_strategy(), 0..=2),
+        )
+            .prop_map(|(head, middle, tail)| {
+                let mut text = head;
+                text.extend(middle);
+                text.extend(tail);
+                text
+            })
+    }
+
+    proptest! {
+        /// B026 (0.85.0): a `#RRGGBB` provider accent color in a settings patch
+        /// reaches the settings file; anything else is ignored.
+        #[test]
+        fn accent_color_patch_stores_only_valid_rrggbb(
+            (color, expect_stored) in accent_case_strategy(),
+        ) {
+            let mut settings = Settings::default();
+            SettingsUpdate {
+                provider_accent_colors: Some(std::collections::HashMap::from([(
+                    "codex".to_string(),
+                    Some(color.clone()),
+                )])),
+                ..SettingsUpdate::default()
+            }
+            .apply_to(&mut settings)
+            .expect("accent color patch applies");
+
+            let stored = settings.accent_color(ProviderId::Codex);
+            if expect_stored {
+                prop_assert_eq!(stored, Some(color.as_str()), "color={:?}", color);
+            } else {
+                prop_assert_eq!(stored, None, "invalid color stored: {:?}", color);
+            }
+        }
+
+        /// B026 (0.85.0): `null` in the accent-color patch clears a stored
+        /// override so the provider falls back to its brand color.
+        #[test]
+        fn accent_color_patch_null_clears_a_stored_override(
+            preseed in valid_accent_strategy(),
+        ) {
+            let mut settings = Settings::default();
+            settings.set_accent_color(ProviderId::Codex, Some(preseed.clone()));
+            prop_assert_eq!(
+                settings.accent_color(ProviderId::Codex),
+                Some(preseed.as_str())
+            );
+
+            SettingsUpdate {
+                provider_accent_colors: Some(std::collections::HashMap::from([(
+                    "codex".to_string(),
+                    None,
+                )])),
+                ..SettingsUpdate::default()
+            }
+            .apply_to(&mut settings)
+            .expect("accent color clear applies");
+
+            prop_assert_eq!(settings.accent_color(ProviderId::Codex), None);
+        }
+
+        /// B026 (0.85.0): the accent color rule itself — `#` followed by
+        /// exactly six ASCII hex digits, in any case, is the only accepted
+        /// shape.
+        #[test]
+        fn accent_hex_accepts_only_hash_plus_six_hex_digits(
+            text in accent_candidate_strategy(),
+        ) {
+            let expected = text.len() == 7
+                && text.starts_with('#')
+                && text[1..].bytes().all(|byte| byte.is_ascii_hexdigit());
+            prop_assert_eq!(is_valid_accent_hex(&text), expected, "{:?}", text);
+        }
+    }
+}

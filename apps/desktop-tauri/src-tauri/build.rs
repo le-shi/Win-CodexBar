@@ -2,6 +2,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 fn main() {
     emit_build_date();
+    // tauri_build links the VC runtime statically and the UCRT dynamically when
+    // STATIC_VCRUNTIME=true (`tauri build` sets it; the release builder sets
+    // false). It doesn't declare the variable, so Cargo would keep the old link
+    // arguments after the value changes.
+    println!("cargo:rerun-if-env-changed=STATIC_VCRUNTIME");
     tauri_build::build()
 }
 
@@ -16,6 +21,10 @@ fn emit_build_date() {
     println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
     println!("cargo:rerun-if-changed=src");
     println!("cargo:rerun-if-changed=../../../rust/src");
+    // generate_context! embeds the bundle icons from tauri.conf.json, but neither
+    // tauri_build nor rustc's dep-info lists them, so an icon-only change left a
+    // stale icon in the crate (CI probe on #1257).
+    println!("cargo:rerun-if-changed=../../../rust/icons");
     let seconds = std::env::var("SOURCE_DATE_EPOCH")
         .ok()
         .and_then(|value| value.trim().parse::<u64>().ok())

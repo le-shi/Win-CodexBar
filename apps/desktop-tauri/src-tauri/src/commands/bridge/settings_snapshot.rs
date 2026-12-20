@@ -88,6 +88,8 @@ pub struct SettingsSnapshot {
     predictive_pace_warning_enabled: bool,
     predictive_pace_warning_lead_hours: u16,
     limit_reset_notifications_enabled: bool,
+    codex_reset_credit_expiry_notifications_enabled: bool,
+    upcoming_reset_notifications_enabled: bool,
     credential_expiry_notifications_enabled: bool,
     session_quota_notifications_enabled: bool,
     show_pace: bool,
@@ -164,6 +166,12 @@ pub struct SettingsSnapshot {
     /// Manual per-model organization limits, read by the card's limit line and the editor.
     #[serde(rename = "openAiModelRateLimits")]
     openai_model_rate_limits: Vec<ModelRateLimitSnapshot>,
+    /// OpenAI API organization for the legacy balance request, or `""`.
+    #[serde(rename = "openAiOrganizationId")]
+    openai_organization_id: String,
+    /// WorkBuddy User-Agent sent with manual cookies, as saved, or `""`.
+    #[serde(rename = "workBuddyUserAgent")]
+    workbuddy_user_agent: String,
     disable_keychain_access: bool,
     wayfinder_gateway_url: String,
     provider_metrics: std::collections::HashMap<String, String>,
@@ -178,6 +186,7 @@ pub struct SettingsSnapshot {
     float_bar_show_reset_inline: bool,
     float_bar_show_cost: bool,
     float_bar_show_weekly: bool,
+    float_bar_use_provider_order: bool,
     promote_tray_icon: bool,
     claude_daily_routines_usage_visible: bool,
     claude_allow_reading_claude_code_credentials: bool,
@@ -234,6 +243,10 @@ impl From<Settings> for SettingsSnapshot {
             .iter()
             .map(ModelRateLimitSnapshot::from)
             .collect();
+        let openai_organization_id = settings.organization_id(ProviderId::OpenAIApi).to_string();
+        let workbuddy_user_agent = settings
+            .manual_user_agent(ProviderId::WorkBuddy)
+            .to_string();
         let codex_openai_web_extras = settings.codex_openai_web_extras();
         let codex_historical_tracking = settings.codex_historical_tracking();
         let codex_local_session_cost_ledger_enabled =
@@ -289,6 +302,9 @@ impl From<Settings> for SettingsSnapshot {
             predictive_pace_warning_enabled: settings.predictive_pace_warning_enabled,
             predictive_pace_warning_lead_hours: settings.predictive_pace_warning_lead_hours,
             limit_reset_notifications_enabled: settings.limit_reset_notifications_enabled,
+            codex_reset_credit_expiry_notifications_enabled: settings
+                .codex_reset_credit_expiry_notifications_enabled,
+            upcoming_reset_notifications_enabled: settings.upcoming_reset_notifications_enabled,
             credential_expiry_notifications_enabled: settings
                 .credential_expiry_notifications_enabled,
             session_quota_notifications_enabled: settings.session_quota_notifications_enabled,
@@ -335,6 +351,8 @@ impl From<Settings> for SettingsSnapshot {
             hooks_enabled: settings.hooks_enabled,
             openai_live_usage_enabled,
             openai_model_rate_limits,
+            openai_organization_id,
+            workbuddy_user_agent,
             http_proxy_enabled: settings.http_proxy_enabled,
             http_proxy_url: settings.http_proxy_url,
             http_proxy_username: settings.http_proxy_username,
@@ -376,6 +394,7 @@ impl From<Settings> for SettingsSnapshot {
             float_bar_show_reset_inline: settings.float_bar_show_reset_inline,
             float_bar_show_cost: settings.float_bar_show_cost,
             float_bar_show_weekly: settings.float_bar_show_weekly,
+            float_bar_use_provider_order: settings.float_bar_use_provider_order,
             promote_tray_icon: settings.promote_tray_icon,
             claude_daily_routines_usage_visible: settings.claude_daily_routines_usage_visible,
             claude_allow_reading_claude_code_credentials: settings

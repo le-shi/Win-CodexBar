@@ -74,6 +74,7 @@ For Claude, browser cookies (the `sessionKey`) are preferred, because they match
 | Provider | Auth | Tracks |
 |---|---|---|
 | Codex | OAuth / CLI | Session, Weekly, Credits |
+| CodeBuddy | Login token / Browser cookies / manual Cookie header | Credits used against total across packages, reset |
 | Claude | Cookies / OAuth fallback / CLI fallback | Session (5h), Weekly |
 | Cursor | Cookies | Plan, Usage, Billing |
 | Factory | Cookies | Usage |
@@ -152,9 +153,14 @@ For Claude, browser cookies (the `sessionKey`) are preferred, because they match
 | Munito | Admin API Key | Today's and this month's organization spend against spend limits |
 | Soniox | Organization API key | Prepaid USD balance, this month's spend against the monthly budget, billing method |
 | Claude Platform | Browser cookies / manual Cookie header | Console API credit and purchased credit, other grants, month-to-date spend |
+| Google Developer Program | Browser cookies / manual Cookie header | Monthly Gen AI and Cloud credit for Google AI Pro and Ultra: used percent, remaining balance, expiry, billing account |
 | Trae CN | Browser cookies / manual Cookie header | Credit allowance used against total, remaining credits, plan name |
 | Chatbox AI | License key | Remaining plan, reward, top-up and image quotas, plan name, plan reset and expiry |
 | abliteration.ai | API Key | Prepaid USD credits: remaining balance, used against total |
+| SiliconFlow | API Key | Prepaid balance in CNY (China) or USD (international) |
+| TrustedRouter | API Key | Key spending limit: remaining balance and daily, weekly, monthly and total spend |
+| Tripo | API Key | Available credit balance and reserved (frozen) credits |
+| OpenDesign | Browser cookies / manual Cookie header | Five-hour and weekly subscription allowance for the active workspace |
 
 </details>
 
@@ -218,7 +224,7 @@ A source build names the CLI `codexbar.exe`. See [docs/CLI.md](docs/CLI.md).
 To build a release locally on Windows, use the cached release builder:
 
 ```powershell
-.\scripts\windows-release-build.ps1 -Ref v0.70.0 -SmokeInstall
+.\scripts\windows-release-build.ps1 -Ref v0.87.0 -SmokeInstall
 ```
 
 It builds the Tauri release binary and the console CLI, checks the installer dependencies, packages the installer with Inno Setup, writes the installer and portable files with SHA-256 checksums, and with `-SmokeInstall` runs a silent install and uninstall test. See [docs/BUILDING.md](docs/BUILDING.md#build-a-release-on-windows) and [docs/release/ci-cd.md](docs/release/ci-cd.md).
@@ -247,7 +253,7 @@ See [docs/PRIVACY.md](docs/PRIVACY.md).
 | WSL setup and sign-in tips | [docs/WSL.md](docs/WSL.md) |
 | Contributing | [CONTRIBUTING.md](CONTRIBUTING.md) |
 
-See [CHANGELOG.md](CHANGELOG.md) for the release history. The current release is 0.70.0.
+See [CHANGELOG.md](CHANGELOG.md) for the release history. The current release is 0.87.0.
 
 ## Local integrations
 

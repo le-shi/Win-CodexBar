@@ -15,7 +15,7 @@ export type SettingsUpdate = { preferredCurrencyCode?: string, enabledProviders?
  * Map of provider CLI name → that provider's full quota warning settings
  * (replaces the stored value; an empty object means Global).
  */
-providerQuotaWarnings?: { [key in string]: ProviderQuotaWarnings }, predictivePaceWarningEnabled?: boolean, predictivePaceWarningLeadHours?: number, limitResetNotificationsEnabled?: boolean, credentialExpiryNotificationsEnabled?: boolean, sessionQuotaNotificationsEnabled?: boolean, showPace?: boolean, trayIconMode?: string, stackedTrayTopProvider?: string, stackedTrayBottomProvider?: string, switcherShowsIcons?: boolean, menuBarShowsHighestUsage?: boolean, menuBarShowsPercent?: boolean, menuBarIconStyle?: MenuBarIconStyle, mergedOverviewSelectedProviders?: Array<string>, mergedOverviewAllAccounts?: boolean, quotaWarningMarkersVisible?: boolean, highlightMenuCardsOnHover?: boolean, workdayTickStyle?: WorkdayTickStyle, menuBarColorPace?: boolean, menuBarColorByProvider?: boolean, menuBarPaceReservePositive?: boolean, providersSortedAlphabetically?: boolean, providersEnabledOnly?: boolean, showAsUsed?: boolean, showAllTokenAccountsInMenu?: boolean, enableAnimations?: boolean, resetTimeRelative?: boolean, showResetWhenExhausted?: boolean, menuBarDisplayMode?: string, overviewLayout?: string, hidePersonalInfo?: boolean, updateChannel?: string, autoDownloadUpdates?: boolean, installUpdatesOnQuit?: boolean, globalShortcut?: string, 
+providerQuotaWarnings?: { [key in string]: ProviderQuotaWarnings }, predictivePaceWarningEnabled?: boolean, predictivePaceWarningLeadHours?: number, limitResetNotificationsEnabled?: boolean, codexResetCreditExpiryNotificationsEnabled?: boolean, upcomingResetNotificationsEnabled?: boolean, credentialExpiryNotificationsEnabled?: boolean, sessionQuotaNotificationsEnabled?: boolean, showPace?: boolean, trayIconMode?: string, stackedTrayTopProvider?: string, stackedTrayBottomProvider?: string, switcherShowsIcons?: boolean, menuBarShowsHighestUsage?: boolean, menuBarShowsPercent?: boolean, menuBarIconStyle?: MenuBarIconStyle, mergedOverviewSelectedProviders?: Array<string>, mergedOverviewAllAccounts?: boolean, quotaWarningMarkersVisible?: boolean, highlightMenuCardsOnHover?: boolean, workdayTickStyle?: WorkdayTickStyle, menuBarColorPace?: boolean, menuBarColorByProvider?: boolean, menuBarPaceReservePositive?: boolean, providersSortedAlphabetically?: boolean, providersEnabledOnly?: boolean, showAsUsed?: boolean, showAllTokenAccountsInMenu?: boolean, enableAnimations?: boolean, resetTimeRelative?: boolean, showResetWhenExhausted?: boolean, menuBarDisplayMode?: string, overviewLayout?: string, hidePersonalInfo?: boolean, updateChannel?: string, autoDownloadUpdates?: boolean, installUpdatesOnQuit?: boolean, globalShortcut?: string, 
 /**
  * Provider-switcher shortcut overrides; replaces the stored overrides.
  */
@@ -37,7 +37,15 @@ openAiLiveUsageEnabled?: boolean,
  * OpenAI API: manual per-model organization limits; replaces the stored list, and an
  * empty list clears it.
  */
-openAiModelRateLimits?: Array<ModelRateLimitSnapshot>, disableKeychainAccess?: boolean, 
+openAiModelRateLimits?: Array<ModelRateLimitSnapshot>, 
+/**
+ * OpenAI API: organization for the legacy balance request; `""` clears it.
+ */
+openAiOrganizationId?: string, 
+/**
+ * WorkBuddy: User-Agent sent with manual cookies, saved as typed; `""` clears it.
+ */
+workBuddyUserAgent?: string, disableKeychainAccess?: boolean, 
 /**
  * Map of provider CLI name → metric preference label.
  */
@@ -45,7 +53,11 @@ providerMetrics?: { [key in string]: string },
 /**
  * Map of provider CLI name → stable raw usage-item IDs hidden in the UI.
  */
-providerHiddenUsageItemIds?: { [key in string]: Array<string> }, floatBarEnabled?: boolean, floatBarOpacity?: number, floatBarScale?: number, floatBarOrientation?: string, floatBarStyle?: string, floatBarClickThrough?: boolean, floatBarProviderIds?: Array<string>, floatBarDarkText?: boolean, floatBarShowResetInline?: boolean, floatBarShowCost?: boolean, floatBarShowWeekly?: boolean, promoteTrayIcon?: boolean, claudeDailyRoutinesUsageVisible?: boolean, alibabaTokenPlanRegion?: string, 
+providerHiddenUsageItemIds?: { [key in string]: Array<string> }, 
+/**
+ * Map of provider CLI name → accent color `#RRGGBB`; `null` clears the override.
+ */
+providerAccentColors?: { [key in string]: string | null }, floatBarEnabled?: boolean, floatBarOpacity?: number, floatBarScale?: number, floatBarOrientation?: string, floatBarStyle?: string, floatBarClickThrough?: boolean, floatBarProviderIds?: Array<string>, floatBarDarkText?: boolean, floatBarShowResetInline?: boolean, floatBarShowCost?: boolean, floatBarShowWeekly?: boolean, floatBarUseProviderOrder?: boolean, promoteTrayIcon?: boolean, claudeDailyRoutinesUsageVisible?: boolean, alibabaTokenPlanRegion?: string, 
 /**
  * Optional user-entered Copilot seat AI-credit allowance; `null` clears it.
  */

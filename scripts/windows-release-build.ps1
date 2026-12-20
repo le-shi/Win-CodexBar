@@ -78,9 +78,24 @@ function Add-PathIfPresent {
 
 $UserCargoBin = Join-Path $env:USERPROFILE ".cargo\bin"
 Add-PathIfPresent $UserCargoBin
-foreach ($nodeRoot in @($env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:LOCALAPPDATA)) {
-    if (-not [string]::IsNullOrWhiteSpace($nodeRoot)) {
-        Add-PathIfPresent (Join-Path $nodeRoot 'nodejs')
+# Only fall back to the standard install folders when no Node is on PATH.
+# Prepending them unconditionally shadowed the Node 24 that
+# install-release-prerequisites.ps1 (or actions/setup-node) validated with the
+# runner image's own Node (v22/v26 on windows-latest).
+if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
+    foreach ($nodeRoot in @($env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:LOCALAPPDATA)) {
+        if (-not [string]::IsNullOrWhiteSpace($nodeRoot)) {
+            Add-PathIfPresent (Join-Path $nodeRoot 'nodejs')
+        }
+    }
+}
+# install-release-prerequisites.ps1 also accepts a per-user Node here. Use it
+# only when no other Node is on PATH, and append it, so it can't shadow the
+# Node that the prerequisite check validated.
+if ($env:LOCALAPPDATA -and -not (Get-Command node -ErrorAction SilentlyContinue)) {
+    $userNodeDir = Join-Path $env:LOCALAPPDATA 'Programs\nodejs'
+    if (Test-Path -LiteralPath $userNodeDir -PathType Container) {
+        $env:Path = "$env:Path;$userNodeDir"
     }
 }
 if ($env:APPDATA) { Add-PathIfPresent (Join-Path $env:APPDATA 'npm') }
@@ -254,6 +269,14 @@ $env:Path = "$rustupBinDir;$env:Path"
 $cargo = Get-Command cargo -ErrorAction Stop
 $rustcCmd = Get-Command rustc -ErrorAction Stop
 $pnpm = Require-Command "pnpm"
+. (Join-Path $PSScriptRoot 'release-pipeline-common.ps1')
+# Same floor as install-release-prerequisites.ps1 ($nodeFallbackVersion).
+$minimumNodeVersion = 'v24.22.1'
+$node = Require-Command "node"
+$nodeVersion = ((& $node.Source --version) | Out-String).Trim()
+Assert-NodeMajor $nodeVersion 24 | Out-Null
+Assert-NodeVersionAtLeast $nodeVersion $minimumNodeVersion
+Write-Host "Node command: $($node.Source) ($nodeVersion)"
 Write-Host "Rustup command: $($rustup.Source)"
 Write-Host "Cargo command: $($cargo.Source)"
 Write-Host "Rustc command: $($rustcCmd.Source)"
@@ -286,6 +309,11 @@ try {
     if ("$env:RUSTFLAGS" -notmatch [regex]::Escape($crtStaticFlag)) {
         $env:RUSTFLAGS = ("$env:RUSTFLAGS $crtStaticFlag").Trim()
     }
+    # `tauri build` sets STATIC_VCRUNTIME=true, and tauri-build then links the
+    # VC runtime statically but the UCRT dynamically (/DEFAULTLIB:ucrt.lib),
+    # which leaves api-ms-win-crt-* imports in the desktop exe. Turn that off
+    # so +crt-static links both statically.
+    $env:STATIC_VCRUNTIME = "false"
     if (-not $env:CARGO_BUILD_TARGET -and [System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform(
         [System.Runtime.InteropServices.OSPlatform]::Windows
     )) {
@@ -302,19 +330,41 @@ try {
     Write-Host "Cargo target cache: $DesktopCargoTargetDir"
     Write-Host "pnpm store cache: $PnpmStoreDir"
 
-    Invoke-Native $pnpm.Source @(
-        "--dir", "apps\desktop-tauri",
-        "install",
-        "--frozen-lockfile",
-        "--store-dir", $PnpmStoreDir
-    )
+    # Corepack picks the pnpm version from the package.json above the working
+    # directory. The source root has none, so a run from there gets Corepack's
+    # last-known-good pnpm instead of the pinned one. Run pnpm from the app
+    # folder, where packageManager pins it, and stop if another version answers.
+    $desktopAppDir = Join-Path $SourceDir "apps\desktop-tauri"
+    $packageManager = [string](Get-Content -Raw -LiteralPath (Join-Path $desktopAppDir "package.json") | ConvertFrom-Json).packageManager
+    if (-not ($packageManager -match '^pnpm@(\d+\.\d+\.\d+)$')) {
+        throw "Unexpected packageManager '$packageManager'; expected an exact pnpm pin."
+    }
+    $expectedPnpm = $Matches[1]
+    # Without CI, pnpm asks before it rebuilds node_modules, and a hidden or
+    # redirected run waits for an answer that never comes.
+    if (-not $env:CI) {
+        $env:CI = "true"
+    }
+    Push-Location -LiteralPath $desktopAppDir
+    try {
+        $activePnpm = ((& $pnpm.Source --version) | Out-String).Trim()
+        if ($activePnpm -ne $expectedPnpm) {
+            throw "pnpm $activePnpm answers in apps\desktop-tauri; packageManager pins $expectedPnpm. Run scripts\install-release-prerequisites.ps1 or put a Corepack pnpm shim first on PATH."
+        }
+        Write-Host "pnpm $activePnpm (pinned by packageManager)"
+        Invoke-Native $pnpm.Source @(
+            "install",
+            "--frozen-lockfile",
+            "--store-dir", $PnpmStoreDir
+        )
+    } finally {
+        Pop-Location
+    }
 
     $tauriBuildLog = Join-Path $AssetsDir "tauri-build.log"
     $tauriBuildErrLog = Join-Path $AssetsDir "tauri-build.err.log"
     Write-Host "Running Tauri build. Logs: $tauriBuildLog and $tauriBuildErrLog"
     $tauriBuildArgs = @(
-        "--dir",
-        "apps\desktop-tauri",
         "exec",
         "tauri",
         "build",
@@ -335,6 +385,7 @@ try {
     $commandLine = "pnpm " + ($quotedArgs -join " ")
     $process = Start-Process -FilePath "cmd.exe" `
         -ArgumentList @("/d", "/s", "/c", $commandLine) `
+        -WorkingDirectory $desktopAppDir `
         -NoNewWindow `
         -PassThru `
         -RedirectStandardOutput $tauriBuildLog `

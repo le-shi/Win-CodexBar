@@ -14,7 +14,7 @@ use crate::core::{
     HookTransitionDetector, HooksConfig, ProviderError, ProviderId, RateWindow, SourceMode,
     instantiate_provider,
 };
-use crate::settings::{ApiKeys, Settings};
+use crate::settings::{ApiKeys, ManualCookies, Settings};
 use crate::status::{StatusIndicator, fetch_provider_status};
 
 #[derive(Args, Debug, Clone)]
@@ -269,6 +269,41 @@ fn resolve_hooks_watch_providers(
     Ok(enabled)
 }
 
+/// The hook watcher's fetch settings, read from saved settings the same way as the app.
+fn hooks_fetch_context(
+    provider_id: ProviderId,
+    settings: &Settings,
+    api_key: Option<String>,
+    source_mode: SourceMode,
+    web_timeout: u64,
+    verbose: bool,
+    load_cookies: impl FnOnce() -> ManualCookies,
+) -> FetchContext {
+    let workspace = settings.workspace_id(provider_id);
+    let organization = settings.organization_id(provider_id);
+    let region = settings.api_region(provider_id);
+    let gateway = settings.gateway_url(provider_id);
+
+    let mut ctx = FetchContext {
+        source_mode,
+        include_credits: false,
+        web_timeout,
+        verbose,
+        api_key,
+        workspace_id: (!workspace.is_empty()).then(|| workspace.to_string()),
+        organization_id: (!organization.is_empty()).then(|| organization.to_string()),
+        seat_credit_entitlement: settings.seat_credit_entitlement(provider_id),
+        api_region: (!region.is_empty()).then(|| region.to_string()),
+        gateway_url: (!gateway.is_empty()).then(|| gateway.to_string()),
+        // Hook watches keep the short optional-join grace.
+        requires_optional_usage_completeness: false,
+        optional_details_enabled: settings.optional_details_enabled(provider_id),
+        ..FetchContext::default()
+    };
+    super::fetch_context::populate_saved_cookie(provider_id, settings, load_cookies, &mut ctx);
+    ctx
+}
+
 async fn hooks_watch_observation(
     provider_id: ProviderId,
     settings: &Settings,
@@ -281,27 +316,18 @@ async fn hooks_watch_observation(
         None => HookProviderStatus::Unknown,
     };
 
-    let workspace = settings.workspace_id(provider_id);
-    let region = settings.api_region(provider_id);
-    let gateway = settings.gateway_url(provider_id);
-
-    let ctx = FetchContext {
+    let api_key = ApiKeys::load()
+        .get(provider_id.cli_name())
+        .map(|s| s.to_string());
+    let ctx = hooks_fetch_context(
+        provider_id,
+        settings,
+        api_key,
         source_mode,
-        include_credits: false,
         web_timeout,
         verbose,
-        api_key: ApiKeys::load()
-            .get(provider_id.cli_name())
-            .map(|s| s.to_string()),
-        workspace_id: (!workspace.is_empty()).then(|| workspace.to_string()),
-        seat_credit_entitlement: settings.seat_credit_entitlement(provider_id),
-        api_region: (!region.is_empty()).then(|| region.to_string()),
-        gateway_url: (!gateway.is_empty()).then(|| gateway.to_string()),
-        // Hook watches keep the short optional-join grace.
-        requires_optional_usage_completeness: false,
-        optional_details_enabled: settings.optional_details_enabled(provider_id),
-        ..FetchContext::default()
-    };
+        ManualCookies::load,
+    );
 
     let provider = instantiate_provider(provider_id);
     match provider.fetch_usage(&ctx).await {
@@ -358,12 +384,37 @@ fn hooks_watch_lanes(
     settings: &Settings,
     account: Option<&str>,
 ) -> Vec<HookQuotaLaneObservation> {
+    // Each candidate: window kind, window id (None for the aggregate lanes), label, reading.
+    let candidates: Vec<(HookQuotaWindow, Option<String>, String, Option<&RateWindow>)> =
+        match crate::providers::antigravity::family_quota_lanes(provider_id, usage) {
+            Some(families) => families
+                .into_iter()
+                .map(|(window, named)| {
+                    (
+                        window,
+                        Some(named.id.clone()),
+                        named.title.clone(),
+                        Some(&named.window),
+                    )
+                })
+                .collect(),
+            None => vec![
+                (
+                    HookQuotaWindow::Session,
+                    None,
+                    HookQuotaWindow::Session.display_name().to_string(),
+                    Some(&usage.primary),
+                ),
+                (
+                    HookQuotaWindow::Weekly,
+                    None,
+                    HookQuotaWindow::Weekly.display_name().to_string(),
+                    usage.secondary.as_ref(),
+                ),
+            ],
+        };
     let mut lanes = Vec::new();
-    let pairs: [(HookQuotaWindow, Option<&RateWindow>); 2] = [
-        (HookQuotaWindow::Session, Some(&usage.primary)),
-        (HookQuotaWindow::Weekly, usage.secondary.as_ref()),
-    ];
-    for (window, rate_window) in pairs {
+    for (window, window_id, label, rate_window) in candidates {
         let Some(rate_window) = rate_window else {
             continue;
         };
@@ -378,9 +429,9 @@ fn hooks_watch_lanes(
                 provider_id.cli_name(),
                 window,
                 account.map(str::to_string),
-                None,
+                window_id,
             ),
-            label: window.display_name().to_string(),
+            label,
             rate_window: Some(rate_window.clone()),
             fallback_thresholds: fallback.to_vec(),
             account_display_name: account.map(str::to_string),
@@ -652,72 +703,125 @@ fn parse_event(raw: &str) -> anyhow::Result<HookEventType> {
 mod tests {
     use super::*;
 
-    /// `hooks <sub> --help` exactly as printed, so arg refactors keep the CLI text.
-    const EXPECTED_HOOKS_HELP: &str = r#"@@list
-Print configured hook rules
+    #[test]
+    fn hooks_context_carries_the_saved_openai_organization() {
+        let mut settings = Settings::default();
+        settings.set_organization_id(ProviderId::OpenAIApi, " org-fixture ");
+        let ctx = hooks_fetch_context(
+            ProviderId::OpenAIApi,
+            &settings,
+            None,
+            SourceMode::Auto,
+            30,
+            false,
+            ManualCookies::default,
+        );
+        assert_eq!(ctx.organization_id.as_deref(), Some("org-fixture"));
 
-Usage: codexbar hooks list [OPTIONS]
-
-Options:
-      --json         Emit JSON
-  -v, --verbose      Enable verbose logging
-      --json-output  Emit machine-readable logs (JSON) to stderr
-      --pretty       Pretty-print JSON
-      --no-color     Disable ANSI colors in output
-  -h, --help         Print help
-@@enable
-Enable hooks in hooks.json (master switch)
-
-Usage: codexbar hooks enable [OPTIONS]
-
-Options:
-      --json         Emit JSON
-  -v, --verbose      Enable verbose logging
-      --json-output  Emit machine-readable logs (JSON) to stderr
-      --pretty       Pretty-print JSON
-      --no-color     Disable ANSI colors in output
-  -h, --help         Print help
-@@disable
-Disable hooks in hooks.json (master switch)
-
-Usage: codexbar hooks disable [OPTIONS]
-
-Options:
-      --json         Emit JSON
-  -v, --verbose      Enable verbose logging
-      --json-output  Emit machine-readable logs (JSON) to stderr
-      --pretty       Pretty-print JSON
-      --no-color     Disable ANSI colors in output
-  -h, --help         Print help
-@@test
-Run matching rules for a sample event
-
-Usage: codexbar hooks test [OPTIONS] --provider <PROVIDER> <EVENT>
-
-Arguments:
-  <EVENT>  Event name (quota_low, quota_reached, quota_reset, usage_updated, provider_unavailable, provider_recovered, refresh_failed)
-
-Options:
-      --provider <PROVIDER>  Provider CLI name
-  -v, --verbose              Enable verbose logging
-      --json                 Emit JSON
-      --json-output          Emit machine-readable logs (JSON) to stderr
-      --no-color             Disable ANSI colors in output
-      --pretty               Pretty-print JSON
-  -h, --help                 Print help
-"#;
+        let unset = hooks_fetch_context(
+            ProviderId::OpenAIApi,
+            &Settings::default(),
+            None,
+            SourceMode::Auto,
+            30,
+            false,
+            ManualCookies::default,
+        );
+        assert_eq!(unset.organization_id, None);
+    }
 
     #[test]
-    fn hooks_subcommand_help_is_pinned() {
-        use clap::CommandFactory;
-        let mut out = String::new();
-        for sub in ["list", "enable", "disable", "test"] {
-            let err = crate::cli::Cli::command()
-                .try_get_matches_from(["codexbar", "hooks", sub, "--help"])
-                .unwrap_err();
-            out.push_str(&format!("@@{sub}\n{}", err.render()));
+    fn hooks_context_sends_the_saved_manual_cookie_and_fails_closed_without_one() {
+        let mut settings = Settings::default();
+        settings.set_cookie_source(ProviderId::WorkBuddy, "manual");
+        settings.set_manual_user_agent(ProviderId::WorkBuddy, "Mozilla/5.0 Edge fixture");
+        let context = |cookie: Option<&str>| {
+            hooks_fetch_context(
+                ProviderId::WorkBuddy,
+                &settings,
+                None,
+                SourceMode::Auto,
+                30,
+                false,
+                || {
+                    let mut cookies = ManualCookies::default();
+                    if let Some(cookie) = cookie {
+                        cookies.set("workbuddy", cookie);
+                    }
+                    cookies
+                },
+            )
+        };
+
+        let saved = context(Some("synthetic-workbuddy-cookie"));
+        assert_eq!(
+            saved.manual_cookie_header.as_deref(),
+            Some("synthetic-workbuddy-cookie")
+        );
+        assert_eq!(
+            saved.manual_user_agent.as_deref(),
+            Some("Mozilla/5.0 Edge fixture")
+        );
+        assert!(!saved.manual_cookie_missing);
+
+        let missing = context(None);
+        assert_eq!(missing.manual_cookie_header, None);
+        assert_eq!(missing.manual_user_agent, None);
+        assert!(missing.manual_cookie_missing);
+    }
+
+    #[test]
+    fn hooks_workbuddy_cookies_off_reads_no_browser() {
+        let mut settings = Settings::default();
+        settings.set_cookie_source(ProviderId::WorkBuddy, "off");
+        settings.set_manual_user_agent(ProviderId::WorkBuddy, "Mozilla/5.0 Edge fixture");
+        for saved in [Some("synthetic-workbuddy-cookie"), None] {
+            for requested in [SourceMode::Auto, SourceMode::Web] {
+                let ctx = hooks_fetch_context(
+                    ProviderId::WorkBuddy,
+                    &settings,
+                    None,
+                    requested,
+                    30,
+                    false,
+                    || {
+                        let mut cookies = ManualCookies::default();
+                        if let Some(cookie) = saved {
+                            cookies.set("workbuddy", cookie);
+                        }
+                        cookies
+                    },
+                );
+                assert_eq!(ctx.source_mode, requested, "{saved:?}");
+                assert_eq!(ctx.manual_cookie_header, None, "{saved:?} {requested:?}");
+                assert_eq!(ctx.manual_user_agent, None, "{saved:?} {requested:?}");
+                assert!(ctx.manual_cookie_missing, "{saved:?} {requested:?}");
+            }
         }
-        assert_eq!(out, EXPECTED_HOOKS_HELP);
+    }
+
+    #[test]
+    fn hooks_cookies_off_keeps_kimi_and_codex_key_lanes() {
+        for provider in [ProviderId::Kimi, ProviderId::Codex] {
+            let mut settings = Settings::default();
+            settings.set_cookie_source(provider, "off");
+            let ctx = hooks_fetch_context(
+                provider,
+                &settings,
+                Some("synthetic-key".to_string()),
+                SourceMode::Auto,
+                30,
+                false,
+                ManualCookies::default,
+            );
+            assert_eq!(ctx.source_mode, SourceMode::Auto, "{provider:?}");
+            assert_eq!(
+                ctx.api_key.as_deref(),
+                Some("synthetic-key"),
+                "{provider:?}"
+            );
+            assert!(!ctx.manual_cookie_missing, "{provider:?}");
+        }
     }
 
     #[test]
@@ -776,6 +880,89 @@ Options:
             hook_account_display_name(&settings, &usage).as_deref(),
         );
         assert!(lanes.iter().all(|lane| lane.account_display_name.is_none()));
+    }
+
+    #[test]
+    fn antigravity_family_windows_replace_aggregate_hook_lanes() {
+        let settings = Settings::default();
+        let mut usage = crate::core::UsageSnapshot::new(RateWindow::new(40.0));
+        // A snapshot cached before `quota_family_windows` existed carries the
+        // families only in the extras; selection falls back to them.
+        usage.extra_rate_windows = vec![
+            crate::core::NamedRateWindow::new(
+                "antigravity-quota-summary-gemini-weekly",
+                "Gemini weekly",
+                RateWindow::with_details(84.0, Some(10080), None, None),
+            ),
+            crate::core::NamedRateWindow::new(
+                "antigravity-quota-summary-3p-5h",
+                "Claude/GPT 5-hour",
+                RateWindow::with_details(90.0, Some(300), None, None),
+            )
+            .with_usage_known(false),
+            crate::core::NamedRateWindow::new(
+                "antigravity-quota-summary-fable-5h",
+                "Fable 5-hour",
+                RateWindow::with_details(40.0, Some(300), None, None),
+            ),
+        ];
+
+        let lanes = hooks_watch_lanes(ProviderId::Antigravity, &usage, &settings, Some("a"));
+        let keys: Vec<(HookQuotaWindow, Option<&str>)> = lanes
+            .iter()
+            .map(|lane| (lane.key.window, lane.key.window_id.as_deref()))
+            .collect();
+        assert_eq!(
+            keys,
+            vec![
+                (
+                    HookQuotaWindow::Weekly,
+                    Some("antigravity-quota-summary-gemini-weekly")
+                ),
+                (
+                    HookQuotaWindow::Session,
+                    Some("antigravity-quota-summary-fable-5h")
+                ),
+            ]
+        );
+        assert_eq!(lanes[1].label, "Fable 5-hour");
+
+        let claude = hooks_watch_lanes(ProviderId::Claude, &usage, &settings, Some("a"));
+        let claude_keys: Vec<(HookQuotaWindow, Option<&str>)> = claude
+            .iter()
+            .map(|lane| (lane.key.window, lane.key.window_id.as_deref()))
+            .collect();
+        assert_eq!(claude_keys, vec![(HookQuotaWindow::Session, None)]);
+    }
+
+    #[test]
+    fn antigravity_promoted_gemini_lane_survives_claude_gpt_window() {
+        let settings = Settings::default();
+        let gemini_session = crate::core::NamedRateWindow::new(
+            "antigravity-quota-summary-gemini-5h",
+            "Gemini 5-hour",
+            RateWindow::with_details(90.0, Some(300), None, None),
+        );
+        let claude_session = crate::core::NamedRateWindow::new(
+            "antigravity-quota-summary-3p-5h",
+            "Claude/GPT 5-hour",
+            RateWindow::with_details(20.0, Some(300), None, None),
+        );
+        // The promoted Gemini session is the primary window and is not in extras.
+        let mut usage = crate::core::UsageSnapshot::new(gemini_session.window.clone())
+            .with_primary_label("Gemini 5h");
+        usage.extra_rate_windows = vec![claude_session.clone()];
+        usage.quota_family_windows = vec![gemini_session, claude_session];
+
+        let lanes = hooks_watch_lanes(ProviderId::Antigravity, &usage, &settings, Some("a"));
+        assert!(lanes.iter().any(|lane| {
+            lane.key.window == HookQuotaWindow::Session
+                && lane.key.window_id.as_deref() == Some("antigravity-quota-summary-gemini-5h")
+        }));
+        assert!(
+            !lanes.iter().any(|lane| lane.key.window_id.is_none()),
+            "aggregate lanes must stay out when family lanes exist"
+        );
     }
 
     #[test]

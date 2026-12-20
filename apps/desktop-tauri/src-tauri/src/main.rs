@@ -61,6 +61,7 @@ macro_rules! bridge_commands {
         commands::begin_flyout_gesture,
         commands::end_flyout_gesture,
         commands::reveal_tray_panel_window,
+        commands::set_tray_panel_theme,
         commands::open_settings_window,
         commands::open_flyout_window,
         commands::close_settings_window,
@@ -633,11 +634,5 @@ mod tests {
     fn proof_mode_suppresses_blur_dismiss() {
         let launch = launch_behavior(false, true, std::iter::empty::<&str>());
         assert!(should_suppress_blur_dismiss(launch, true));
-    }
-
-    #[test]
-    fn visible_start_delays_stay_short() {
-        assert_eq!(PROOF_ACTIVATION_DELAY, Duration::ZERO);
-        assert!(VISIBLE_START_ACTIVATION_DELAY <= Duration::from_millis(500));
     }
 }

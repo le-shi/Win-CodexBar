@@ -360,9 +360,12 @@ impl KiroProvider {
             is_summary,
             is_managed_plan: lowered.contains("managed by admin")
                 || lowered.contains("managed by organization"),
-            reset_date: Self::capture_text(stripped, r"resets on (\d{2}/\d{2})")
-                .as_deref()
-                .and_then(Self::parse_reset_date),
+            reset_date: Self::capture_text(
+                stripped,
+                r"resets on (\d{4}-\d{2}-\d{2}|\d{2}/\d{2})\b",
+            )
+            .as_deref()
+            .and_then(Self::parse_reset_date),
             credits_percent,
             matched_percent,
             matched_credits,
@@ -388,9 +391,13 @@ impl KiroProvider {
             return (plan_line.trim().to_string(), true, false);
         }
 
-        let legacy = Self::capture_text(stripped, r"\|\s*(KIRO\s+[\w+]+)")
-            .unwrap_or_else(|| "Kiro".to_string());
-        (legacy, false, false)
+        let header = Self::capture_text(
+            stripped,
+            r"(?m)Estimated Usage[ \t]*\|[^\n|]*\|[ \t]*([A-Z][A-Z0-9 +]+?)[ \t]*\r?(?:\||$)",
+        )
+        .or_else(|| Self::capture_text(stripped, r"\|\s*(KIRO\s+[\w+]+)"))
+        .unwrap_or_else(|| "Kiro".to_string());
+        (header, false, false)
     }
 
     fn parse_credit_usage(stripped: &str) -> (f64, bool, bool) {
@@ -518,8 +525,12 @@ impl KiroProvider {
         result
     }
 
-    /// Parse reset date from MM/DD format
+    /// Parse reset date from YYYY-MM-DD or MM/DD format
     fn parse_reset_date(date_str: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+        if let Ok(date) = chrono::NaiveDate::parse_from_str(date_str, "%Y-%m-%d") {
+            return Some(date.and_hms_opt(0, 0, 0)?.and_utc());
+        }
+
         let parts: Vec<&str> = date_str.split('/').collect();
         if parts.len() != 2 {
             return None;
@@ -606,6 +617,92 @@ impl Provider for KiroProvider {
                 crate::core::ProviderStateKind::LocalRuntimeOffline
             }
             _ => error.state_kind(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod properties {
+    use super::*;
+    use proptest::prelude::*;
+    use proptest::string::string_regex;
+
+    /// A plan name inside the Estimated Usage header alphabet: an uppercase
+    /// lead, then uppercase letters, digits, `+` and single spaces.
+    fn plan_strategy() -> impl Strategy<Value = String> {
+        (
+            string_regex("[A-Z][A-Z0-9+]{0,9}").expect("valid plan word regex"),
+            prop::collection::vec(
+                string_regex("[A-Z0-9+]{1,9}").expect("valid plan word regex"),
+                0..=3,
+            ),
+        )
+            .prop_map(|(first, rest)| {
+                let mut words = vec![first];
+                words.extend(rest);
+                words.join(" ")
+            })
+            .prop_filter("the header pattern needs at least two characters", |plan| {
+                plan.len() >= 2
+            })
+    }
+
+    /// The middle header cell (`resets on ...` in real reports). It never
+    /// contains `|` or a newline, and never the words "Estimated Usage" or
+    /// "Plan:" so it cannot shadow the generated row.
+    fn middle_strategy() -> impl Strategy<Value = &'static str> {
+        prop_oneof![
+            Just(""),
+            Just("resets on 2026-12-01"),
+            Just("resets on 12/01"),
+            Just(" quota summary "),
+            Just(" resets in 3 days "),
+        ]
+    }
+
+    /// What may follow the plan cell: spaces, a closing pipe, or end of line.
+    fn suffix_strategy() -> impl Strategy<Value = &'static str> {
+        prop_oneof![
+            Just(""),
+            Just(" |"),
+            Just("   "),
+            Just("\r"),
+            Just("\t|"),
+            Just(" | 50% | next"),
+        ]
+    }
+
+    /// Noise lines carry no `|`, `:` or newline, so they can never form a
+    /// `Plan:` row or a second Estimated Usage header.
+    fn noise_strategy() -> impl Strategy<Value = String> {
+        string_regex("[A-Za-z0-9 .,()%/-]{0,32}").expect("valid noise regex")
+    }
+
+    proptest! {
+        /// B068 (0.85.0): a multi-word plan in the CLI's "Estimated Usage"
+        /// header keeps every word — "KIRO PRO MAX" must not degrade to
+        /// "KIRO PRO" (fix commit 6cb830265).
+        #[test]
+        fn estimated_usage_header_keeps_every_plan_word(
+            plan in plan_strategy(),
+            middle in middle_strategy(),
+            suffix in suffix_strategy(),
+            before in prop::collection::vec(noise_strategy(), 0..=3),
+            after in prop::collection::vec(noise_strategy(), 0..=2),
+        ) {
+            let mut text = String::new();
+            for line in &before {
+                text.push_str(line);
+                text.push('\n');
+            }
+            text.push_str(&format!("Estimated Usage | {middle} | {plan}{suffix}\n"));
+            for line in &after {
+                text.push_str(line);
+                text.push('\n');
+            }
+            let (name, new_format, summary) = KiroProvider::parse_plan_name(&text);
+            prop_assert_eq!(name, plan, "plan name lost words in {:?}", text);
+            prop_assert!(!new_format && !summary, "header path flags in {text:?}");
         }
     }
 }

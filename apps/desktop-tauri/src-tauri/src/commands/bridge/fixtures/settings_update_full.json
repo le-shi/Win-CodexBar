@@ -43,6 +43,8 @@
   "predictivePaceWarningEnabled": true,
   "predictivePaceWarningLeadHours": 6,
   "limitResetNotificationsEnabled": true,
+  "codexResetCreditExpiryNotificationsEnabled": true,
+  "upcomingResetNotificationsEnabled": true,
   "credentialExpiryNotificationsEnabled": true,
   "sessionQuotaNotificationsEnabled": true,
   "showPace": true,
@@ -129,6 +131,8 @@
       "requestsPerMinute": 500
     }
   ],
+  "openAiOrganizationId": "org-fixture",
+  "workBuddyUserAgent": "Mozilla/5.0 Edge fixture",
   "disableKeychainAccess": true,
   "providerMetrics": {
     "codex": "weekly"
@@ -137,6 +141,9 @@
     "codex": [
       "credits"
     ]
+  },
+  "providerAccentColors": {
+    "codex": "#3B82F6"
   },
   "floatBarEnabled": true,
   "floatBarOpacity": 85,
@@ -151,6 +158,7 @@
   "floatBarShowResetInline": true,
   "floatBarShowCost": true,
   "floatBarShowWeekly": true,
+  "floatBarUseProviderOrder": true,
   "promoteTrayIcon": true,
   "claudeDailyRoutinesUsageVisible": true,
   "alibabaTokenPlanRegion": "intl",

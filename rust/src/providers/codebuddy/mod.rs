@@ -6,7 +6,15 @@
 //! Auth sources (priority):
 //! 1. Manual Cookie header (Settings / token accounts)
 //! 2. `~/.codebuddy/cb_cookie.txt` (same file as codebuddy-statusline)
-//! 3. Browser cookies for `codebuddy.cn` / `www.codebuddy.cn`
+//! 3. Local CodeBuddy CLI/IDE login token (see `read_login_token`)
+//! 4. Browser cookies for `codebuddy.cn` / `www.codebuddy.cn`
+//!
+//! The login token comes from the shared auth store the CodeBuddy CLI/IDE
+//! maintains. It is sent as `Authorization: Bearer` + `X-Domain` and is only
+//! used when it is a plaintext string that has not expired; an encrypted
+//! `$wbEncrypted` envelope or a stale token falls back to the cookie sources.
+//! A token the server rejects (HTTP 401/403) is retried once with browser
+//! cookies, so a revoked token never hides a valid web session.
 //!
 //! Auto mode falls back to the shared `~/.codebuddy/cb_credits.json` cache on
 //! *transient* web failures only (network/429/5xx/WAF-HTML). Expired or invalid
@@ -15,15 +23,22 @@
 //! silently reading stale credit data.
 //!
 //! The cache stores typed numeric totals (`CreditTotals`) plus a SHA-256
-//! fingerprint of the cookie that produced them (`accountHash`). A cache
-//! belonging to a different account is rejected, so one account never sees
-//! another account's stale credits. Caches written by external statusline
+//! fingerprint of the cookie that produced them (`accountHash`). After a
+//! cookie was resolved, a cache belonging to a different account is rejected,
+//! so that account never sees another account's stale credits. With no
+//! resolved cookie (Auto) or in CLI mode there is nothing to compare, and the
+//! cache is read as it is. Caches written by external statusline
 //! helpers (no fingerprint) are still accepted.
+//!
+//! Totals prefer the current billing cycle's `CycleCapacity*` fields and fall
+//! back to the lifetime `Capacity*` fields. A monthly package keeps its
+//! lifetime `CapacityUsed` at 0 while the cycle is in use, so the cycle fields
+//! are the only accurate counters for it.
 //!
 //! EdgeOne note: UA must look like Chrome without `Edg/` or the WAF returns 401.
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeZone as _, Utc};
 use reqwest::{Client, StatusCode, Url};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -81,16 +96,19 @@ impl CodeBuddyProvider {
         }
     }
 
-    async fn fetch_web(&self, cookie: &str) -> Result<ProviderFetchResult, FetchFailure> {
+    async fn fetch_web(
+        &self,
+        credential: &Credential,
+    ) -> Result<ProviderFetchResult, FetchFailure> {
         // One retry for transient proxy/WAF/network flakes (common on EdgeOne).
         let mut last_failure: Option<FetchFailure> = None;
         for attempt in 0..2u8 {
-            match self.fetch_web_once(cookie).await {
+            match self.fetch_web_once(credential).await {
                 Ok((snapshot, totals)) => {
                     // Persist typed totals so Auto can soft-fail on the next
                     // transient flake. Failures here never mask the fetch.
                     if let Some(path) = credits_cache_path() {
-                        let fingerprint = cookie_fingerprint(cookie);
+                        let fingerprint = credential_fingerprint(credential.secret());
                         if let Err(err) = write_credits_cache(&path, &totals, Some(&fingerprint)) {
                             tracing::debug!(%err, "CodeBuddy: failed to write local credits cache");
                         }
@@ -115,13 +133,12 @@ impl CodeBuddyProvider {
 
     async fn fetch_web_once(
         &self,
-        cookie: &str,
+        credential: &Credential,
     ) -> Result<(UsageSnapshot, CreditTotals), FetchFailure> {
         let body = request_body();
-        let response = self
+        let mut request = self
             .client
             .post(&self.api_url)
-            .header("Cookie", cookie)
             .header("Accept", "application/json, text/plain, */*")
             .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.7")
             .header("Content-Type", "application/json")
@@ -132,7 +149,14 @@ impl CodeBuddyProvider {
             .header("sec-fetch-dest", "empty")
             .header("sec-fetch-mode", "cors")
             .header("sec-fetch-site", "same-origin")
-            .json(&body)
+            .json(&body);
+        request = match credential {
+            Credential::Cookie(cookie) => request.header("Cookie", cookie),
+            Credential::Bearer(token) => request
+                .header("Authorization", format!("Bearer {token}"))
+                .header("X-Domain", "www.codebuddy.cn"),
+        };
+        let response = request
             .send()
             .await
             .map_err(|e| FetchFailure::Transient(ProviderError::Network(e)))?;
@@ -195,20 +219,78 @@ impl CodeBuddyProvider {
         ))
     }
 
-    fn resolve_cookie(&self, ctx: &FetchContext) -> Result<String, ProviderError> {
+    fn resolve_credential(&self, ctx: &FetchContext) -> Result<Credential, ProviderError> {
         if let Some(normalized) = ctx
             .manual_cookie_header
             .as_deref()
             .and_then(normalize_cookie_header)
         {
-            return Ok(normalized);
+            return Ok(Credential::Cookie(normalized));
         }
         if let Some(from_file) = read_cookie_file() {
-            return Ok(from_file);
+            return Ok(Credential::Cookie(from_file));
         }
+        // A selected token account must not pick up the machine's own login.
+        let account_selected = ctx.token_account_isolated || ctx.token_account_kind.is_some();
+        if !account_selected && let Some(token) = read_login_token() {
+            return Ok(Credential::Bearer(token));
+        }
+        self.browser_cookie_credential()
+    }
+
+    /// One browser session for `codebuddy.cn`, as a Cookie credential.
+    fn browser_cookie_credential(&self) -> Result<Credential, ProviderError> {
         let header =
             crate::providers::browser_cookie_header(&["codebuddy.cn", "www.codebuddy.cn"])?;
-        normalize_cookie_header(&header).ok_or(ProviderError::NoCookies)
+        normalize_cookie_header(&header)
+            .map(Credential::Cookie)
+            .ok_or(ProviderError::NoCookies)
+    }
+
+    /// Fetch with `credential`; when a login token is rejected, retry once with
+    /// browser cookies. A stale or revoked CLI/IDE token must not hide a valid
+    /// web session, but cookies are only tried after an auth failure so the
+    /// transient retry/cache semantics above are unchanged.
+    async fn fetch_web_with_browser_fallback<F>(
+        &self,
+        credential: Credential,
+        browser_cookie: F,
+    ) -> (Credential, Result<ProviderFetchResult, FetchFailure>)
+    where
+        F: FnOnce() -> Result<Credential, ProviderError>,
+    {
+        let failure = match self.fetch_web(&credential).await {
+            Ok(result) => return (credential, Ok(result)),
+            Err(failure) => failure,
+        };
+        if !matches!(credential, Credential::Bearer(_)) || !is_auth_failure(&failure) {
+            return (credential, Err(failure));
+        }
+        match browser_cookie() {
+            Ok(fallback) => {
+                let result = self.fetch_web(&fallback).await;
+                (fallback, result)
+            }
+            // No browser session to fall back to: report the token rejection.
+            Err(_) => (credential, Err(failure)),
+        }
+    }
+}
+
+/// What the provider sends to the billing API.
+#[derive(Debug)]
+enum Credential {
+    /// A `Cookie:` header.
+    Cookie(String),
+    /// A Bearer token from the local CodeBuddy login state.
+    Bearer(String),
+}
+
+impl Credential {
+    fn secret(&self) -> &str {
+        match self {
+            Self::Cookie(value) | Self::Bearer(value) => value,
+        }
     }
 }
 
@@ -272,6 +354,15 @@ fn failure_for_status(status: StatusCode) -> Option<FetchFailure> {
     Some(FetchFailure::Permanent(ProviderError::Other(format!(
         "CodeBuddy get-user-resource returned HTTP {status}"
     ))))
+}
+
+/// A rejected credential (401/403 or an auth-flavoured payload) is the only
+/// failure a different credential can heal.
+fn is_auth_failure(failure: &FetchFailure) -> bool {
+    matches!(
+        failure,
+        FetchFailure::Permanent(ProviderError::AuthRequired)
+    )
 }
 
 fn response_too_large() -> ProviderError {
@@ -396,6 +487,60 @@ fn credits_cache_path() -> Option<PathBuf> {
     env_path("CB_CREDITS_FILE").or_else(|| codebuddy_home().map(|h| h.join("cb_credits.json")))
 }
 
+/// Login state written by the CodeBuddy CLI/IDE (shared auth store).
+const AUTH_FILE_NAME: &str = "Tencent-Cloud.coding-copilot.info";
+/// The auth file is a few KB; anything larger is not the file we expect.
+const MAX_AUTH_BYTES: u64 = 1024 * 1024;
+
+fn auth_file_path() -> Option<PathBuf> {
+    env_path("CB_AUTH_FILE").or_else(|| {
+        dirs::data_local_dir().map(|root| {
+            root.join("CodeBuddyExtension")
+                .join("Data")
+                .join("Public")
+                .join("auth")
+                .join(AUTH_FILE_NAME)
+        })
+    })
+}
+
+fn read_login_token() -> Option<String> {
+    let path = auth_file_path()?;
+    let metadata = std::fs::metadata(&path).ok()?;
+    if metadata.len() > MAX_AUTH_BYTES {
+        return None;
+    }
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let value: Value = serde_json::from_str(&raw).ok()?;
+    access_token_from_auth_json(&value)
+}
+
+/// Extract a plaintext Bearer token from the shared login state.
+///
+/// Returns `None` for a missing token, an encrypted `$wbEncrypted` envelope
+/// (newer Tencent clients store the token as an object), or an access token
+/// past the file's `expiresAt`. Without a refresh implementation a stale token
+/// cannot be used, so the caller falls back to cookies.
+fn access_token_from_auth_json(value: &Value) -> Option<String> {
+    let auth = value.get("auth")?;
+    let token = auth.get("accessToken")?.as_str()?.trim();
+    if token.is_empty() {
+        return None;
+    }
+    if !auth
+        .get("tokenType")
+        .and_then(Value::as_str)
+        .is_some_and(|token_type| token_type.eq_ignore_ascii_case("bearer"))
+    {
+        return None;
+    }
+    let expires_at = DateTime::<Utc>::from_timestamp_millis(auth.get("expiresAt")?.as_i64()?)?;
+    if expires_at <= Utc::now() {
+        return None;
+    }
+    Some(token.to_string())
+}
+
 fn read_cookie_file() -> Option<String> {
     let path = cookie_file_path()?;
     let raw = std::fs::read_to_string(path).ok()?;
@@ -408,10 +553,10 @@ fn normalize_cookie_header(raw: &str) -> Option<String> {
     normalize_cookie_pairs(strip_cookie_prefix(header.trim()))
 }
 
-/// First 8 bytes of SHA-256(cookie), hex — 16 chars, no cookie material.
+/// First 8 bytes of SHA-256(secret), hex — 16 chars, no credential material.
 /// Used as an account discriminator for the local credits cache; never logged.
-fn cookie_fingerprint(cookie: &str) -> String {
-    let digest = Sha256::digest(cookie.as_bytes());
+fn credential_fingerprint(secret: &str) -> String {
+    let digest = Sha256::digest(secret.as_bytes());
     let mut out = String::with_capacity(16);
     for byte in &digest[..8] {
         use std::fmt::Write as _;
@@ -463,10 +608,9 @@ fn totals_from_api_payload(value: &Value) -> Result<CreditTotals, ProviderError>
     let mut reset: Option<DateTime<Utc>> = None;
 
     for account in accounts {
-        total += precise_or_field(account, "CapacitySizePrecise", "CapacitySize").unwrap_or(0.0);
-        used += precise_or_field(account, "CapacityUsedPrecise", "CapacityUsed").unwrap_or(0.0);
-        remaining +=
-            precise_or_field(account, "CapacityRemainPrecise", "CapacityRemain").unwrap_or(0.0);
+        total += capacity_credits(account, CapacityKind::Size).unwrap_or(0.0);
+        used += capacity_credits(account, CapacityKind::Used).unwrap_or(0.0);
+        remaining += capacity_credits(account, CapacityKind::Remain).unwrap_or(0.0);
         if let Some(reset_at) = expire_time(account) {
             reset = Some(reset.map_or(reset_at, |prev| prev.min(reset_at)));
         }
@@ -665,13 +809,63 @@ fn format_int_with_commas(value: i64) -> String {
     s
 }
 
-fn precise_or_field(account: &Value, precise_key: &str, fallback_key: &str) -> Option<f64> {
-    number_field(account, &[precise_key]).or_else(|| number_field(account, &[fallback_key]))
+/// Which credit counter to read from a package.
+#[derive(Debug, Clone, Copy)]
+enum CapacityKind {
+    Size,
+    Used,
+    Remain,
+}
+
+/// Read one of a package's credit counters, preferring the current billing
+/// cycle's `CycleCapacity*` fields over the lifetime `Capacity*` fields.
+///
+/// A monthly package (`CapacityType = 4`) keeps its lifetime `CapacityUsed` at
+/// 0 while the cycle is in use, so summing the lifetime fields reports 0% used.
+/// Every package also carries `CycleCapacity*` (equal to the lifetime value for
+/// one-off packs), so the cycle value is the correct counter for both.
+fn capacity_credits(account: &Value, kind: CapacityKind) -> Option<f64> {
+    match kind {
+        CapacityKind::Size => number_field(
+            account,
+            &[
+                "CycleCapacitySizePrecise",
+                "CycleCapacitySize",
+                "CapacitySizePrecise",
+                "CapacitySize",
+            ],
+        ),
+        CapacityKind::Used => number_field(
+            account,
+            &[
+                "CycleCapacityUsedPrecise",
+                "CycleCapacityUsed",
+                "CapacityUsedPrecise",
+                "CapacityUsed",
+            ],
+        ),
+        CapacityKind::Remain => number_field(
+            account,
+            &[
+                "CycleCapacityRemainPrecise",
+                "CycleCapacityRemain",
+                "CapacityRemainPrecise",
+                "CapacityRemain",
+            ],
+        ),
+    }
 }
 
 fn expire_time(account: &Value) -> Option<DateTime<Utc>> {
-    // Common field names observed on Tencent package objects.
+    // `DeductionEndTime` is the package's deduction window end (epoch millis).
+    // `ExpiredTime` is often an empty string on auto-renewing packs, so fall
+    // back to `CycleEndTime`, which the API writes as China Standard Time with
+    // no zone suffix.
     [
+        "DeductionEndTime",
+        "deductionEndTime",
+        "ExpiredTime",
+        "expiredTime",
         "ExpireTime",
         "expireTime",
         "ExpireTimeStamp",
@@ -681,6 +875,22 @@ fn expire_time(account: &Value) -> Option<DateTime<Utc>> {
     ]
     .iter()
     .find_map(|key| account.get(key).and_then(datetime_from_value))
+    .or_else(|| {
+        ["CycleEndTime", "cycleEndTime"]
+            .iter()
+            .find_map(|key| account.get(key).and_then(china_datetime_from_value))
+    })
+}
+
+/// Parse a China Standard Time timestamp (`YYYY-MM-DD HH:MM:SS`, no zone).
+fn china_datetime_from_value(value: &Value) -> Option<DateTime<Utc>> {
+    let raw = value.as_str()?;
+    let naive = chrono::NaiveDateTime::parse_from_str(raw.trim(), "%Y-%m-%d %H:%M:%S").ok()?;
+    let offset = chrono::FixedOffset::east_opt(8 * 3600)?;
+    offset
+        .from_local_datetime(&naive)
+        .single()
+        .map(|dt| dt.with_timezone(&Utc))
 }
 
 /// Accept a datetime as either an epoch number/float-string or a date string.
@@ -734,12 +944,27 @@ impl Provider for CodeBuddyProvider {
         ProviderId::CodeBuddy
     }
 
+    /// Browser cookies come last, after the cookie file and the local login
+    /// token. If the shell imported them up front as a manual cookie, they
+    /// would hide the token.
+    fn owns_browser_cookie_resolution(&self) -> bool {
+        true
+    }
+
     async fn fetch_usage(&self, ctx: &FetchContext) -> Result<ProviderFetchResult, ProviderError> {
         match ctx.source_mode {
-            SourceMode::Auto | SourceMode::Web => match self.resolve_cookie(ctx) {
-                Ok(cookie) => {
-                    let fingerprint = cookie_fingerprint(&cookie);
-                    match self.fetch_web(&cookie).await {
+            SourceMode::Auto | SourceMode::Web => match self.resolve_credential(ctx) {
+                Ok(credential) => {
+                    let (used, outcome) = self
+                        .fetch_web_with_browser_fallback(credential, || {
+                            self.browser_cookie_credential()
+                        })
+                        .await;
+                    // Key the cache by the credential that produced the
+                    // outcome, so a cookie fallback never adopts the token's
+                    // fingerprint.
+                    let fingerprint = credential_fingerprint(used.secret());
+                    match outcome {
                         Ok(result) => Ok(result),
                         Err(fail) => {
                             // Transient flakes in Auto may soft-fail to the

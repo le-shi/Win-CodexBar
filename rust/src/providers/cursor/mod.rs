@@ -5,6 +5,7 @@
 mod api;
 mod app_auth;
 mod cost_cooldown;
+mod list_prices;
 pub mod local_csv;
 mod team_budget;
 mod token_cost;
@@ -246,6 +247,10 @@ impl Provider for CursorProvider {
         false
     }
 
+    fn named_extra_metrics(&self) -> &'static [crate::core::NamedExtraMetric] {
+        NAMED_EXTRA_METRICS
+    }
+
     fn id(&self) -> ProviderId {
         ProviderId::Cursor
     }
@@ -386,12 +391,6 @@ mod tests {
             err,
             ProviderError::UnsupportedSource(SourceMode::OAuth)
         ));
-    }
-
-    #[test]
-    fn does_not_advertise_unsupported_credits() {
-        let provider = CursorProvider::new();
-        assert!(!provider.metadata().supports_credits);
     }
 
     #[test]

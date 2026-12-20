@@ -2,19 +2,20 @@ import { useEffect, useState } from "react";
 import type {
   DeepSeekPricingStatus,
   PaceSnapshot,
+  PaceBudgetSnapshot,
+  PaceChartSnapshot,
   ProviderUsageSnapshot,
   RateWindowSnapshot,
   SessionEquivalentForecastSnapshot,
+  WindowPaceDetail,
 } from "../../../../types/bridge";
-import type { LocaleKey } from "../../../../i18n/keys";
+import { isLocaleKey, type LocaleKey } from "../../../../i18n/keys";
 import { useLocale } from "../../../../hooks/useLocale";
 import { useMonthlyLimitBlockNow } from "../../../../hooks/useMonthlyLimitBlockNow";
 import { DEEPSEEK_PRICING_EVENT } from "../../../../hooks/useDeepSeekPricingStatus";
 import { getDeepSeekPricingStatus } from "../../../../lib/tauri";
-import { getPaceBudget, type PaceBudget } from "../../../../lib/paceBudget";
 import { isMonthlyLimitBlockActive } from "../../../../lib/monthlyLimitBlock";
 import { formatSignedPace } from "../../../../lib/paceSign";
-import { providerAllowsPace } from "../../../../lib/providerPace";
 import { localizeWindowLabel } from "../../../../lib/windowLabels";
 import { paceCategory } from "../../../tray/paceCategory";
 import PaceDetailsChart from "../../../../components/PaceDetailsChart";
@@ -25,6 +26,7 @@ const WEEKLY_WINDOW_MINUTES = 7 * 24 * 60;
 /** Upstream session-quota estimate: "Estimated: {n} session quota(s) left". */
 export function formatSessionEquivalentEstimate(
   forecast: SessionEquivalentForecastSnapshot | null | undefined,
+  t: (key: LocaleKey) => string,
 ): string | null {
   if (!forecast) return null;
   const raw = forecast.estimatedWindowsToExhaustWeekly;
@@ -34,8 +36,9 @@ export function formatSessionEquivalentEstimate(
     Number.isInteger(rounded) || Math.abs(rounded - Math.round(rounded)) < 1e-9
       ? String(Math.round(rounded))
       : rounded.toFixed(1);
-  const unit = rounded > 0 && rounded <= 1 ? "session quota" : "session quotas";
-  return `Estimated: ${display} ${unit} left`;
+  const unit =
+    rounded > 0 && rounded <= 1 ? t("SessionQuotaLeftSingular") : t("SessionQuotaLeftPlural");
+  return t("SessionEquivalentEstimate").replace("{}", display).replace("{}", unit);
 }
 
 export function formatBudget(value: number): string {
@@ -45,15 +48,20 @@ export function formatBudget(value: number): string {
 interface WeeklyBudget {
   id: string;
   label: string;
-  snap: RateWindowSnapshot;
-  budget: PaceBudget;
+  budget: PaceBudgetSnapshot;
+  chart: PaceChartSnapshot | null;
 }
 
 type T = (key: LocaleKey) => string;
 
-/** Weekly (or longer) windows with an on-pace budget; blocked windows have none. */
+/**
+ * Weekly (or longer) windows with an on-pace budget; blocked windows have none.
+ * The budget and chart values come from `paces` (computed in Rust); this only
+ * picks the windows to show.
+ */
 export function weeklyBudgets(
   provider: ProviderUsageSnapshot,
+  paces: WindowPaceDetail[],
   t: T,
   language: string,
   monthlyLimitBlockNow: number,
@@ -74,7 +82,9 @@ export function weeklyBudgets(
     { id: "model-specific", label: t("DetailWindowModelSpecific"), snap: provider.modelSpecific },
     {
       id: "tertiary",
-      label: localizeWindowLabel(provider.tertiaryLabel, t) || t("DetailWindowTertiary"),
+      label: isLocaleKey(provider.tertiaryLabelKey)
+        ? t(provider.tertiaryLabelKey)
+        : localizeWindowLabel(provider.tertiaryLabel, t) || t("DetailWindowTertiary"),
       snap: provider.tertiary,
     },
     ...provider.extraRateWindows.map((extra) => ({
@@ -91,8 +101,10 @@ export function weeklyBudgets(
     if (!snap || snap.isExhausted || snap.isInformational) continue;
     if (snap.windowMinutes == null || snap.windowMinutes < WEEKLY_WINDOW_MINUTES) continue;
     if (isMonthlyLimitBlockActive(snap.monthlyLimitBlock, monthlyLimitBlockNow)) continue;
-    const budget = getPaceBudget(snap);
-    if (budget) result.push({ id: window.id, label: window.label, snap, budget });
+    const pace = paces.find((entry) => entry.windowId === window.id);
+    if (pace?.budget) {
+      result.push({ id: window.id, label: window.label, budget: pace.budget, chart: pace.chart });
+    }
   }
   return result;
 }
@@ -186,9 +198,11 @@ function DeepSeekPricing({ t }: { t: T }) {
  */
 export function UsageDetailsSection({
   provider,
+  paces = [],
   paceReservePositive = false,
 }: {
   provider: ProviderUsageSnapshot | null;
+  paces?: WindowPaceDetail[];
   paceReservePositive?: boolean;
 }) {
   const { t, language } = useLocale();
@@ -209,14 +223,10 @@ export function UsageDetailsSection({
     ) : null;
   }
 
-  const paceAllowed = providerAllowsPace(
-    provider.providerId,
-    provider.sourceLabel,
-    provider.paceAuthoritative,
-  );
-  const budgets = paceAllowed ? weeklyBudgets(provider, t, language, monthlyLimitBlockNow) : [];
+  const paceAllowed = provider.paceAuthoritative !== false;
+  const budgets = paceAllowed ? weeklyBudgets(provider, paces, t, language, monthlyLimitBlockNow) : [];
   const forecast = paceAllowed
-    ? formatSessionEquivalentEstimate(provider.sessionEquivalentForecast)
+    ? formatSessionEquivalentEstimate(provider.sessionEquivalentForecast, t)
     : null;
   const pace =
     paceAllowed &&
@@ -237,7 +247,7 @@ export function UsageDetailsSection({
       <h4>{t("PanelUsageDetails")}</h4>
       {pace && <PaceBars pace={pace} reservePositive={paceReservePositive} t={t} />}
       {forecast && <div className="provider-usage-details__forecast">{forecast}</div>}
-      {budgets.map(({ id, label, snap, budget }) => (
+      {budgets.map(({ id, label, budget, chart }) => (
         <div className="provider-usage-details__budget" key={id}>
           <div className="provider-usage-details__budget-title">
             {label} · {t("PanelOnPaceBudget")}
@@ -256,7 +266,7 @@ export function UsageDetailsSection({
               </span>
             ))}
           </div>
-          <PaceDetailsChart snap={snap} t={t} />
+          {chart && <PaceDetailsChart chart={chart} t={t} />}
         </div>
       ))}
       {burndown && <QuotaBurndownChart burndown={burndown} t={t} />}

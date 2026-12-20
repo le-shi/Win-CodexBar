@@ -22,6 +22,8 @@ const tauriMocks = vi.hoisted(() => ({
   getWorkAreaRect: vi.fn(),
   reanchorTrayPanel: vi.fn(),
   revealTrayPanelWindow: vi.fn(),
+  getSystemTheme: vi.fn().mockResolvedValue("dark"),
+  setTrayPanelTheme: vi.fn().mockResolvedValue(undefined),
   getAppInfo: vi.fn().mockResolvedValue({
     name: "CodexBar",
     version: "0.70.0",
@@ -49,6 +51,7 @@ const eventMocks = vi.hoisted(() => ({
 
 const windowMocks = vi.hoisted(() => ({
   getCurrentWindow: vi.fn(() => ({
+    onScaleChanged: vi.fn().mockResolvedValue(() => {}),
     setSize: vi.fn().mockResolvedValue(undefined),
     close: vi.fn().mockResolvedValue(undefined),
     innerSize: vi.fn().mockResolvedValue({ width: 310, height: 200 }),

@@ -6,6 +6,7 @@
 pub mod agent_sessions;
 pub mod atomic_file;
 pub mod browser;
+pub mod claude_cli;
 pub mod cli;
 pub mod cli_usage_cache;
 pub mod codex_accounts;
@@ -22,6 +23,7 @@ pub mod login;
 #[cfg(windows)]
 pub mod managed_process;
 pub mod notifications;
+pub mod openai_subscription;
 pub mod power_assertion;
 pub mod process_environment;
 pub mod providers;
@@ -29,11 +31,13 @@ pub mod secure_file;
 pub mod settings;
 pub mod sound;
 pub mod spend_contract;
+pub mod spend_model_ranking;
 pub mod spend_trend;
 
 pub mod status;
 pub mod switcher_shortcuts;
 pub mod tray;
+pub mod tty;
 pub mod updater;
 pub mod wsl;
 

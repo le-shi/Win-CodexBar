@@ -59,8 +59,8 @@ impl AccountManager {
         };
         let expires = text_field(entry.value(), "expires_at")
             .and_then(|value| DateTime::parse_from_rfc3339(&value).ok());
-        if !force && !expires.is_some_and(|date| date <= Utc::now() + chrono::Duration::seconds(60))
-        {
+        // 非强制刷新时，仅在确认凭据即将过期或已经过期后才尝试更新。
+        if !force && expires.is_none_or(|date| date > Utc::now() + chrono::Duration::seconds(60)) {
             return Ok(text);
         }
         let refresh = text_field(entry.value(), "refresh_token")

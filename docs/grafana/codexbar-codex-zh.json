@@ -380,7 +380,7 @@
       "targets": [
         {
           "editorMode": "code",
-          "expr": "100 * sum(codexbar_provider_up{job=~\"${job}\",instance=~\"${instance}\",provider=\"codex\"} * on(job, instance) group_left up{job=~\"${job}\",instance=~\"${instance}\"}) / clamp_min(count(up{job=~\"${job}\",instance=~\"${instance}\"}), 1)",
+          "expr": "100 * (sum(codexbar_provider_up{job=~\"${job}\",instance=~\"${instance}\",provider=\"codex\"} * on(job, instance) group_left up{job=~\"${job}\",instance=~\"${instance}\"}) or vector(0)) / clamp_min(count(up{job=~\"${job}\",instance=~\"${instance}\"}), 1)",
           "instant": true,
           "legendFormat": "健康率",
           "range": false,
@@ -726,7 +726,7 @@
       "targets": [
         {
           "editorMode": "code",
-          "expr": "max by (node) (label_join(max by (job, instance) (codexbar_reset_credits_available{job=~\"${job}\",instance=~\"${instance}\",provider=\"codex\"}), \"node\", \" / \", \"job\", \"instance\"))",
+          "expr": "label_join(max by (job, instance) (codexbar_reset_credits_available{job=~\"${job}\",instance=~\"${instance}\",provider=\"codex\"}), \"node\", \" / \", \"job\", \"instance\")",
           "format": "table",
           "instant": true,
           "legendFormat": "可用张数",
@@ -735,7 +735,7 @@
         },
         {
           "editorMode": "code",
-          "expr": "max by (node) (label_join((max by (job, instance) (codexbar_reset_credits_next_expiry_timestamp_seconds{job=~\"${job}\",instance=~\"${instance}\",provider=\"codex\"}) * 1000) or on(job, instance) (max by (job, instance) (codexbar_reset_credits_available{job=~\"${job}\",instance=~\"${instance}\",provider=\"codex\"}) * 0), \"node\", \" / \", \"job\", \"instance\"))",
+          "expr": "label_join((max by (job, instance) (codexbar_reset_credits_next_expiry_timestamp_seconds{job=~\"${job}\",instance=~\"${instance}\",provider=\"codex\"}) * 1000) or on(job, instance) (max by (job, instance) (codexbar_reset_credits_available{job=~\"${job}\",instance=~\"${instance}\",provider=\"codex\"}) * 0), \"node\", \" / \", \"job\", \"instance\")",
           "format": "table",
           "instant": true,
           "legendFormat": "最近到期",
@@ -762,7 +762,8 @@
               "__name__": true,
               "job": true,
               "monitor": true,
-              "provider": true
+              "provider": true,
+              "instance": true
             },
             "indexByName": {
               "node": 0,
@@ -1040,7 +1041,7 @@
       "targets": [
         {
           "editorMode": "code",
-          "expr": "max by (node) (label_join(((max by (job, instance) (codexbar_subscription_expiry_timestamp_seconds{job=~\"${job}\",instance=~\"${instance}\",provider=\"codex\"}) or on(job, instance) max by (job, instance) (codexbar_subscription_renewal_timestamp_seconds{job=~\"${job}\",instance=~\"${instance}\",provider=\"codex\"}) or on(job, instance) max by (job, instance) (codexbar_subscription_period_end_timestamp_seconds{job=~\"${job}\",instance=~\"${instance}\",provider=\"codex\"})) * 1000) or on(job, instance) (max by (job, instance) (codexbar_provider_up{job=~\"${job}\",instance=~\"${instance}\",provider=\"codex\"}) * 0), \"node\", \" / \", \"job\", \"instance\"))",
+          "expr": "label_join(((max by (job, instance) (codexbar_subscription_expiry_timestamp_seconds{job=~\"${job}\",instance=~\"${instance}\",provider=\"codex\"}) or on(job, instance) max by (job, instance) (codexbar_subscription_renewal_timestamp_seconds{job=~\"${job}\",instance=~\"${instance}\",provider=\"codex\"}) or on(job, instance) max by (job, instance) (codexbar_subscription_period_end_timestamp_seconds{job=~\"${job}\",instance=~\"${instance}\",provider=\"codex\"})) * 1000) or on(job, instance) (max by (job, instance) (codexbar_provider_up{job=~\"${job}\",instance=~\"${instance}\",provider=\"codex\"}) * 0), \"node\", \" / \", \"job\", \"instance\")",
           "format": "table",
           "instant": true,
           "legendFormat": "订阅结束时间",
@@ -1058,7 +1059,8 @@
               "__name__": true,
               "job": true,
               "monitor": true,
-              "provider": true
+              "provider": true,
+              "instance": true
             },
             "indexByName": {
               "node": 0,

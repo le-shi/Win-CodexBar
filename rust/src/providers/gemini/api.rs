@@ -50,7 +50,7 @@ impl GeminiApi {
         let code_assist = self.load_code_assist_status(&access_token).await;
         if is_consumer_client_unsupported(&code_assist, hosted_domain.as_deref()) {
             return Err(ProviderError::Other(
-                "Gemini consumer-tier access has been retired by Google. Enable the Antigravity provider or switch to a supported Gemini Code Assist account."
+                "Google no longer supports Gemini CLI OAuth for individual, AI Pro, or Ultra accounts. Enable CodexBar's Antigravity provider, sign in to Antigravity or run `agy`, then refresh."
                     .to_string(),
             ));
         }
@@ -224,7 +224,7 @@ impl GeminiApi {
     }
 
     fn gemini_binary_oauth_credentials(&self) -> Option<OAuthClientCredentials> {
-        let gemini_path = which::which("gemini").ok()?;
+        let gemini_path = crate::host::helper_lookup::find_helper("gemini")?;
         let resolved = std::fs::canonicalize(&gemini_path).unwrap_or(gemini_path);
         let base_dir = resolved.parent()?;
 

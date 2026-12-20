@@ -320,7 +320,8 @@ export function createProofRouter(
           ]
         : [];
     },
-    get_provider_region_options: () => [],
+    get_provider_region_options: (args) =>
+      scenario.regionOptions?.[stringArg(args, "providerId")] ?? [],
     get_provider_workspace_id: (args) => workspaceIds.get(stringArg(args, "providerId")) ?? null,
     // The shell rejects with a plain string, which the UI shows as-is.
     set_provider_workspace_id: (args) => {
@@ -333,7 +334,7 @@ export function createProofRouter(
     get_provider_gateway_url: () => "",
     get_provider_azure_api_version: () => null,
     get_api_keys: () => [],
-    get_api_key_providers: () => [],
+    get_api_key_providers: () => scenario.apiKeyProviders ?? [],
     has_openrouter_management_api_key: () => false,
     has_vercel_access_token: () => false,
     get_manual_cookies: () => [],
@@ -450,6 +451,7 @@ export function createProofRouter(
     reanchor_tray_panel: () => null,
     reset_flyout_position: () => null,
     reveal_tray_panel_window: () => null,
+    set_tray_panel_theme: () => null,
     resize_float_bar: () => null,
     open_external_url: () => null,
     open_release_page: () => null,

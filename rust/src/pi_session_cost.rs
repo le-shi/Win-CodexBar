@@ -6,7 +6,7 @@
 
 use chrono::{DateTime, Duration, Utc};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -18,6 +18,12 @@ use crate::agent_sessions::pi_family::roots::{
 };
 use crate::core::{CostUsagePricing, ModelsDevPricingSnapshot, pricing_snapshot};
 use crate::cost_scanner::CostSummary;
+
+mod breakdown;
+
+use crate::agent_sessions::pi_family::parser::sanitized_title;
+pub use breakdown::{PiBreakdowns, PiProjectBreakdown, PiSessionBreakdown, PiUsageTotals};
+use breakdown::{PiFileMeta, normalize_project_path};
 
 /// The Pi backend that owns a row's pricing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,19 +154,46 @@ pub fn scan_pi_compatible_into(
     )
 }
 
+/// [`scan_pi_compatible_into`] that also records per-session rows, so a
+/// caller folding the merged usage into its own grouping can see how much
+/// Pi/OMP history it absorbed (upstream #5026).
+pub fn scan_pi_compatible_into_with_breakdowns(
+    summary: &mut CostSummary,
+    target: PiMappedProvider,
+    cutoff: DateTime<Utc>,
+    cancel: Option<&AtomicBool>,
+    seen_entries: &mut HashSet<String>,
+    breakdowns: &mut PiBreakdowns,
+) -> PiScanEvidence {
+    scan_roots_with_breakdowns(
+        summary,
+        cutoff,
+        cancel,
+        seen_entries,
+        pi_compatible_session_roots(scan_home()),
+        Some(target),
+        &pricing_snapshot(),
+        Some(breakdowns),
+    )
+}
+
 /// Scan Pi and OMP history as one standalone provider-owned source.
 ///
 /// The compatible Codex/Claude paths above intentionally project these rows
 /// into their native summaries. This path keeps the same parser and pricing,
 /// but accepts both mapped providers and shares one deduplication set across
 /// both roots so standalone Pi history is not double-counted.
+///
+/// Also fills `breakdowns` with the per-session and per-project rows, built
+/// from the same counted rows as the totals.
 pub fn scan_pi_into(
     summary: &mut CostSummary,
     cutoff: DateTime<Utc>,
     cancel: Option<&AtomicBool>,
     seen_entries: &mut HashSet<String>,
+    breakdowns: &mut PiBreakdowns,
 ) -> PiScanEvidence {
-    scan_roots_into(
+    scan_roots_with_breakdowns(
         summary,
         cutoff,
         cancel,
@@ -168,6 +201,7 @@ pub fn scan_pi_into(
         pi_compatible_session_roots(scan_home()),
         None,
         &pricing_snapshot(),
+        Some(breakdowns),
     )
 }
 
@@ -245,6 +279,33 @@ fn scan_roots_into(
     target: Option<PiMappedProvider>,
     pricing: &ModelsDevPricingSnapshot,
 ) -> PiScanEvidence {
+    scan_roots_with_breakdowns(
+        summary,
+        cutoff,
+        cancel,
+        seen_entries,
+        roots,
+        target,
+        pricing,
+        None,
+    )
+}
+
+/// [`scan_roots_into`] that also records per-session rows when `breakdowns` is set.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors scan_roots_into; the optional breakdown sink is the eighth input"
+)]
+fn scan_roots_with_breakdowns(
+    summary: &mut CostSummary,
+    cutoff: DateTime<Utc>,
+    cancel: Option<&AtomicBool>,
+    seen_entries: &mut HashSet<String>,
+    roots: Vec<PathBuf>,
+    target: Option<PiMappedProvider>,
+    pricing: &ModelsDevPricingSnapshot,
+    mut breakdowns: Option<&mut PiBreakdowns>,
+) -> PiScanEvidence {
     let mut sessions = 0u32;
     let mut evidence = PiScanEvidence::default();
     for root in roots {
@@ -259,9 +320,22 @@ fn scan_roots_into(
                 return false;
             }
             let before = seen_entries.len();
+            let mut totals = PiUsageTotals::default();
+            let mut model_costs: HashMap<String, f64> = HashMap::new();
+            let mut last_activity: Option<DateTime<Utc>> = None;
             let file = for_each_pi_entry(path, cutoff, target, seen_entries, pricing, |entry| {
                 apply_entry(summary, &entry);
+                if breakdowns.is_some() {
+                    totals.add_entry(&entry);
+                    *model_costs.entry(entry.model.clone()).or_insert(0.0) += entry.cost;
+                    last_activity = last_activity.max(entry.timestamp);
+                }
             });
+            if let Some(breakdowns) = breakdowns.as_deref_mut() {
+                // A file whose rows carry no timestamp dates the session by its mtime.
+                let activity = last_activity.or_else(|| file_modified(path));
+                breakdowns.record_file(path, &file.meta, totals, &model_costs, activity);
+            }
             if file.counted > 0 || seen_entries.len() > before {
                 sessions += 1;
             }
@@ -308,6 +382,15 @@ fn apply_entry(summary: &mut CostSummary, entry: &PiEntry) {
     tokens.input_tokens += entry.input;
     tokens.output_tokens += entry.output;
     tokens.cached_tokens += entry.cache_read + entry.cache_create;
+    tokens.cache_read_tokens += entry.cache_read;
+    tokens.cache_creation_tokens += entry.cache_create;
+}
+
+fn file_modified(path: &Path) -> Option<DateTime<Utc>> {
+    std::fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .map(DateTime::<Utc>::from)
 }
 
 fn cancelled(cancel: Option<&AtomicBool>) -> bool {
@@ -345,10 +428,11 @@ fn walk_jsonl(
     complete
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 struct PiFileScanResult {
     counted: u32,
     complete: bool,
+    meta: PiFileMeta,
 }
 
 fn for_each_pi_entry(
@@ -363,11 +447,12 @@ fn for_each_pi_entry(
         return PiFileScanResult {
             counted: 0,
             complete: false,
+            meta: PiFileMeta::default(),
         };
     };
     let mut counted = 0u32;
     let mut complete = true;
-    let mut session_id = None;
+    let mut meta = PiFileMeta::default();
     let reader = BufReader::new(file);
     for (ordinal, line_result) in reader.lines().enumerate() {
         let Ok(line) = line_result else {
@@ -381,13 +466,7 @@ fn for_each_pi_entry(
             complete = false;
             continue;
         };
-        if session_id.is_none() {
-            session_id = value
-                .get("id")
-                .and_then(|id| id.as_str())
-                .filter(|_| value.get("type").and_then(Value::as_str) == Some("session"))
-                .map(str::to_string);
-        }
+        meta.apply(&value);
         let Some(entry) = parse_pi_assistant_entry_any(&value, pricing) else {
             // Malformed rows from unsupported backends affect only standalone
             // history, so a native scan keeps its completeness.
@@ -414,14 +493,65 @@ fn for_each_pi_entry(
         if target.is_some_and(|target| entry.provider != Some(target)) {
             continue;
         }
-        let entry_id = entry_dedup_key(&value, path, ordinal, session_id.as_deref());
+        let entry_id = entry_dedup_key(&value, path, ordinal, meta.session_id.as_deref());
         if !seen.insert(entry_id) {
             continue;
         }
         on_entry(entry);
         counted += 1;
     }
-    PiFileScanResult { counted, complete }
+    PiFileScanResult {
+        counted,
+        complete,
+        meta,
+    }
+}
+
+impl PiFileMeta {
+    /// Applies one metadata record. Usage rows carry no metadata, so they fall through.
+    fn apply(&mut self, value: &Value) {
+        let text = |key: &str| {
+            value
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        // Titles are shown in the terminal, so control characters and newlines go.
+        let title = |key: &str| {
+            value
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .and_then(sanitized_title)
+        };
+        match value.get("type").and_then(Value::as_str) {
+            Some("session") => {
+                if self.session_id.is_none() {
+                    self.session_id = value.get("id").and_then(Value::as_str).map(str::to_string);
+                }
+                if self.cwd.is_none() {
+                    self.cwd = text("cwd").map(|cwd| normalize_project_path(&cwd));
+                }
+                // A header title counts only until a title record takes the slot.
+                if !self.title_recorded && self.title.is_none() {
+                    self.title = title("title");
+                }
+            }
+            Some("title") => {
+                self.title_recorded = true;
+                self.title = title("title");
+            }
+            Some("session_info") => {
+                if let Some(name) = value.get("name").and_then(Value::as_str) {
+                    self.title_recorded = true;
+                    self.title = sanitized_title(name.trim());
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 fn looks_like_usage_candidate(value: &Value) -> bool {
@@ -733,3 +863,325 @@ fn num(usage: &Value, keys: &[&str]) -> u64 {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod properties {
+    use super::*;
+    use proptest::prelude::*;
+    use proptest::string::string_regex;
+
+    /// Assistant-row token counters in u64 range, past the i32 ceiling the
+    /// pre-0.85.0 Claude branch clamped to. Capped at 1e12 so priced costs
+    /// stay far enough below the f64 precision floor that the one-hour
+    /// premium can never round away.
+    fn token_counts() -> impl Strategy<Value = (u64, u64, u64, u64)> {
+        (
+            0u64..=1_000_000_000_000,
+            0u64..=1_000_000_000_000,
+            0u64..=1_000_000_000_000,
+            0u64..=1_000_000_000_000,
+        )
+            .prop_map(|counts| {
+                if counts == (0, 0, 0, 0) {
+                    (1, 0, 0, 0)
+                } else {
+                    counts
+                }
+            })
+    }
+
+    /// The one-hour share of cache writes: often zero, sometimes any u64;
+    /// the parser clamps it to the total writes.
+    fn one_hour_share() -> impl Strategy<Value = u64> {
+        prop_oneof![
+            2 => Just(0u64),
+            8 => 1u64..=1_000_000_000_000,
+        ]
+    }
+
+    /// `cacheWrite1h` (0), `cache_write_1h` (1), or nested
+    /// `cttl.ephemeral1h` (2).
+    fn one_hour_spelling() -> impl Strategy<Value = u8> {
+        0u8..3
+    }
+
+    fn usage_json(
+        input: u64,
+        output: u64,
+        cache_read: u64,
+        cache_write: u64,
+        one_hour: Option<(u64, u8)>,
+    ) -> Value {
+        let mut usage = serde_json::json!({
+            "input": input,
+            "output": output,
+            "cacheRead": cache_read,
+            "cacheWrite": cache_write,
+        });
+        if let Some((share, spelling)) = one_hour {
+            match spelling {
+                0 => usage["cacheWrite1h"] = share.into(),
+                1 => usage["cache_write_1h"] = share.into(),
+                _ => usage["cttl"] = serde_json::json!({ "ephemeral1h": share }),
+            }
+        }
+        usage
+    }
+
+    fn assistant_usage_row(provider: &str, model: &str, usage: Value) -> Value {
+        serde_json::json!({
+            "id": "prop-row",
+            "role": "assistant",
+            "provider": provider,
+            "model": model,
+            "usage": usage,
+        })
+    }
+
+    fn empty_catalog() -> ModelsDevPricingSnapshot {
+        ModelsDevPricingSnapshot::from_catalog_json_for_tests("{}").expect("empty catalog")
+    }
+
+    /// models.dev Anthropic entry whose 5-minute write rate (3.75/M) stays
+    /// below the one-hour rate (2 x the 3/M input rate), with a 200k
+    /// long-context tier.
+    fn routed_catalog() -> ModelsDevPricingSnapshot {
+        ModelsDevPricingSnapshot::from_catalog_json_for_tests(
+            r#"{
+                "anthropic": {"models": {"claude-routed-fixture": {"id": "claude-routed-fixture", "cost": {
+                    "input": 3, "output": 15, "cache_read": 0.3, "cache_write": 3.75,
+                    "context_over_200k": {"input": 6, "output": 30, "cache_read": 0.6, "cache_write": 7.5}
+                }}}}
+            }"#,
+        )
+        .expect("routed catalog")
+    }
+
+    /// Parses the all-5m, all-1h and mixed rows for one usage shape.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one generated usage shape plus the row's provider, model and catalog"
+    )]
+    fn one_hour_entries(
+        provider: &str,
+        model: &str,
+        pricing: &ModelsDevPricingSnapshot,
+        input: u64,
+        output: u64,
+        cache_read: u64,
+        cache_write: u64,
+        one_hour: u64,
+        spelling: u8,
+    ) -> (PiEntry, PiEntry, PiEntry) {
+        let parse = |share: Option<(u64, u8)>| {
+            let row = assistant_usage_row(
+                provider,
+                model,
+                usage_json(input, output, cache_read, cache_write, share),
+            );
+            parse_pi_assistant_entry_any(&row, pricing)
+                .expect("generated assistant usage row parses")
+        };
+        (
+            parse(None),
+            parse(Some((cache_write, 0))),
+            parse(Some((one_hour, spelling))),
+        )
+    }
+
+    /// The one-hour share bills at 2x the input rate, strictly above the
+    /// 5-minute write rate and never above the all-one-hour cost.
+    fn assert_one_hour_bounds(
+        cost_5m: f64,
+        cost_1h: f64,
+        cost_mixed: f64,
+        share: u64,
+        total_writes: u64,
+    ) {
+        assert!(
+            cost_mixed >= cost_5m,
+            "mixed {cost_mixed} below all-5m {cost_5m}"
+        );
+        assert!(
+            cost_mixed <= cost_1h,
+            "mixed {cost_mixed} above all-1h {cost_1h}"
+        );
+        if share > 0 && total_writes > 0 {
+            assert!(
+                cost_mixed > cost_5m,
+                "one-hour share must bill above the 5-minute rate: mixed {cost_mixed} == 5m {cost_5m}"
+            );
+            if share < total_writes {
+                assert!(
+                    cost_mixed < cost_1h,
+                    "partial one-hour share must stay below the all-one-hour cost: mixed {cost_mixed} == 1h {cost_1h}"
+                );
+            } else {
+                assert_eq!(
+                    cost_mixed, cost_1h,
+                    "a fully one-hour write total matches the all-one-hour cost"
+                );
+            }
+        }
+    }
+
+    /// A backend string that maps to no native provider: ASCII
+    /// alphanumerics and dashes, minus the codex/openai/anthropic/claude/
+    /// bedrock markers `map_provider` recognises.
+    fn unmapped_backend() -> impl Strategy<Value = String> {
+        string_regex("[a-z0-9][a-z0-9-]{0,24}")
+            .expect("backend regex")
+            .prop_filter("backend must stay unmapped", |backend| {
+                let lowered = backend.to_ascii_lowercase();
+                !["codex", "openai", "anthropic", "claude", "bedrock"]
+                    .iter()
+                    .any(|bad| lowered.contains(bad))
+            })
+    }
+
+    fn ascii_model() -> impl Strategy<Value = String> {
+        string_regex("[a-z0-9][a-z0-9._-]{0,30}").expect("model regex")
+    }
+
+    /// Where the backend string sits in the row: top-level `provider`,
+    /// top-level `api`, or nested under `message.provider`.
+    #[derive(Debug, Clone, Copy)]
+    enum BackendSpot {
+        Provider,
+        Api,
+        NestedMessage,
+    }
+
+    fn backend_spot() -> impl Strategy<Value = BackendSpot> {
+        prop_oneof![
+            2 => Just(BackendSpot::Provider),
+            1 => Just(BackendSpot::Api),
+            1 => Just(BackendSpot::NestedMessage),
+        ]
+    }
+
+    fn backend_row(backend: &str, model: &str, usage: Value, spot: BackendSpot) -> Value {
+        match spot {
+            BackendSpot::Provider => serde_json::json!({
+                "role": "assistant",
+                "provider": backend,
+                "model": model,
+                "usage": usage,
+            }),
+            BackendSpot::Api => serde_json::json!({
+                "role": "assistant",
+                "api": backend,
+                "model": model,
+                "usage": usage,
+            }),
+            BackendSpot::NestedMessage => serde_json::json!({
+                "message": {
+                    "role": "assistant",
+                    "provider": backend,
+                    "model": model,
+                    "usage": usage,
+                },
+            }),
+        }
+    }
+
+    proptest! {
+        /// B109 (0.85.0): Pi Anthropic rows bill the one-hour share of cache
+        /// writes at the one-hour rate (twice the input rate), so a mixed
+        /// row's cost sits strictly between the all-5m and all-1h costs.
+        /// Built-in Sonnet 4.6 rates via an empty catalog.
+        #[test]
+        fn builtin_anthropic_one_hour_writes_bill_between_5m_and_1h(
+            (input, output, cache_read, cache_write) in token_counts(),
+            one_hour in one_hour_share(),
+            spelling in one_hour_spelling(),
+        ) {
+            let pricing = empty_catalog();
+            let (entry_5m, entry_1h, entry_mixed) = one_hour_entries(
+                "anthropic",
+                "claude-sonnet-4-6",
+                &pricing,
+                input,
+                output,
+                cache_read,
+                cache_write,
+                one_hour,
+                spelling,
+            );
+            assert!(entry_mixed.pricing_known);
+            assert_eq!(entry_mixed.provider, Some(PiMappedProvider::Claude));
+            assert_one_hour_bounds(
+                entry_5m.cost,
+                entry_1h.cost,
+                entry_mixed.cost,
+                one_hour.min(cache_write),
+                cache_write,
+            );
+        }
+
+        /// B109 (0.85.0): same one-hour rule on the models.dev path, where
+        /// the long-context tier is chosen from input, cache reads and all
+        /// cache writes.
+        #[test]
+        fn catalog_anthropic_one_hour_writes_bill_between_5m_and_1h(
+            (input, output, cache_read, cache_write) in token_counts(),
+            one_hour in one_hour_share(),
+            spelling in one_hour_spelling(),
+        ) {
+            let pricing = routed_catalog();
+            let (entry_5m, entry_1h, entry_mixed) = one_hour_entries(
+                "anthropic",
+                "claude-routed-fixture",
+                &pricing,
+                input,
+                output,
+                cache_read,
+                cache_write,
+                one_hour,
+                spelling,
+            );
+            assert!(entry_mixed.pricing_known);
+            assert_eq!(entry_mixed.provider, Some(PiMappedProvider::Claude));
+            assert_one_hour_bounds(
+                entry_5m.cost,
+                entry_1h.cost,
+                entry_mixed.cost,
+                one_hour.min(cache_write),
+                cache_write,
+            );
+        }
+
+        /// B120 (0.85.0): a backend without native pricing keeps its usage
+        /// as unpriced `backend/model` tokens instead of dropping the row
+        /// or borrowing another provider's rates.
+        #[test]
+        fn unmapped_backend_rows_stay_unpriced_as_backend_model(
+            backend in unmapped_backend(),
+            model in ascii_model(),
+            (input, output, cache_read, cache_write) in token_counts(),
+            spot in backend_spot(),
+        ) {
+            let pricing = empty_catalog();
+            let row = backend_row(
+                &backend,
+                &model,
+                usage_json(input, output, cache_read, cache_write, None),
+                spot,
+            );
+            let entry = parse_pi_assistant_entry_any(&row, &pricing);
+            assert!(
+                entry.is_some(),
+                "backend {backend:?} without native pricing dropped its usage row"
+            );
+            let entry = entry.expect("checked above");
+            assert!(entry.provider.is_none());
+            assert_eq!(entry.model, format!("{backend}/{model}"));
+            assert_eq!(entry.cost, 0.0);
+            assert!(!entry.pricing_known);
+            assert_eq!(entry.input, input);
+            assert_eq!(entry.output, output);
+            assert_eq!(entry.cache_read, cache_read);
+            assert_eq!(entry.cache_create, cache_write);
+        }
+    }
+}

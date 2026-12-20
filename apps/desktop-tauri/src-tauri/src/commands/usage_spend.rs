@@ -7,9 +7,10 @@ use codexbar::cost_scanner::{
     CostScanner, TOKEN_ACTIVITY_DAYS, TokenActivityDay, daily_token_activity,
 };
 use codexbar::spend_contract::{
-    SpendContract, build_contract_from_period_summary, build_local_spend_contract,
+    SpendContract, SpendModelRow, build_contract_from_period_summary, build_local_spend_contract,
     build_local_spend_contract_for_period, build_local_spend_contract_from_summary,
 };
+use codexbar::spend_model_ranking::{SpendModelCurrencyGroup, SpendModelSource};
 use codexbar::spend_trend::SpendTrend;
 use serde::Serialize;
 use tauri::State;
@@ -17,15 +18,18 @@ use tauri::State;
 use super::ProviderUsageSnapshot;
 use crate::state::AppState;
 use std::collections::{BTreeSet, HashMap};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 mod build;
+use build::{
+    PeriodModelSource, build_usage_spend_summary, cost_tracking_off_summary, model_groups_for_view,
+};
 #[cfg(test)]
 use build::{
     antigravity_spend_values, cached_spend, include_in_shared_overview, period_cost_from_daily,
     selected_period_scan,
 };
-use build::{build_usage_spend_summary, cost_tracking_off_summary};
 
 #[derive(Debug, Clone, Serialize, ts_rs::TS)]
 #[ts(export, export_to = "../../src/types/generated/")]
@@ -94,6 +98,9 @@ struct SpendValues {
     source: String,
     refreshing: bool,
     stale_updated_at: Option<String>,
+    /// Model rows the provider's period scan already produced, moved into
+    /// `period_model_sources` by the caller after the match.
+    model_source: Option<PeriodModelSource>,
 }
 
 #[derive(Debug, Clone, Serialize, ts_rs::TS)]
@@ -117,6 +124,9 @@ pub struct UsageSpendSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub trend: Option<SpendTrend>,
+    /// Cross-provider Models view: one ranked group per currency, built from
+    /// the model rows the period scans already produced.
+    pub model_groups: Vec<SpendModelCurrencyGroup>,
 }
 
 #[derive(Debug, Clone, Serialize, ts_rs::TS)]
@@ -149,6 +159,8 @@ fn token_activity_sources(
 struct CachedUsageSpendSummary {
     key: String,
     summary: UsageSpendSummary,
+    /// Unfiltered by hidden sources; the hidden list is applied on each read.
+    model_sources: Vec<SpendModelSource>,
     refresh_owner: Option<UsageSpendRefreshOwner>,
 }
 
@@ -169,6 +181,43 @@ struct UsageSpendCoordinator {
     next_generation: u64,
     current: Option<(UsageSpendRefreshOwner, UsageSpendRefreshPhase)>,
     cache: Option<CachedUsageSpendSummary>,
+    /// A summary build (a full local-log scan) is running. Only one runs at a
+    /// time: the tray Overview asks again on every `provider-updated` event and
+    /// the cache key moves with every provider refresh, so without this guard
+    /// slow builds stacked up until the blocking pool and memory ran out.
+    building: bool,
+}
+
+/// What a request does about the shared summary build.
+#[derive(Debug)]
+enum UsageSpendBuildClaim {
+    /// Serve this summary without scanning.
+    Reuse(Box<BuiltUsageSpendSummary>),
+    /// This request now owns the build slot and must release it.
+    Build,
+    /// Another build is running and does not serve this request; wait for it
+    /// to finish, then claim again.
+    Wait,
+}
+
+/// Longest a request waits for another build before giving up.
+const USAGE_SPEND_BUILD_WAIT: Duration = Duration::from_secs(10 * 60);
+
+/// Signalled whenever the build slot is released.
+static USAGE_SPEND_BUILD_FINISHED: Condvar = Condvar::new();
+
+/// Releases the build slot when the build ends, including by panic.
+struct UsageSpendBuildSlot;
+
+impl Drop for UsageSpendBuildSlot {
+    fn drop(&mut self) {
+        let mut coordinator = usage_spend_coordinator()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        coordinator.release_build();
+        drop(coordinator);
+        USAGE_SPEND_BUILD_FINISHED.notify_all();
+    }
 }
 
 impl UsageSpendCoordinator {
@@ -213,6 +262,48 @@ impl UsageSpendCoordinator {
         self.cache
             .as_ref()
             .filter(|existing| !force_refresh && existing.key == key)
+    }
+
+    /// Decide whether this request reuses a summary, builds one, or waits.
+    ///
+    /// While a build runs, a request that is not forced gets the last summary
+    /// when only the provider snapshots differ (stale while revalidate),
+    /// instead of queueing a second full scan. A summary built for another
+    /// day, period or privacy setting is never served; such a request waits
+    /// for the build and then builds its own. The stale summary carries no
+    /// refresh owner, so it can never clear the indexing state of the build
+    /// that produced it.
+    fn claim_build(&mut self, key: &str, force_refresh: bool) -> UsageSpendBuildClaim {
+        if let Some(existing) = self.reusable(key, force_refresh) {
+            return UsageSpendBuildClaim::Reuse(Box::new(BuiltUsageSpendSummary {
+                key: existing.key.clone(),
+                summary: existing.summary.clone(),
+                model_sources: existing.model_sources.clone(),
+                refresh_owner: existing.refresh_owner.clone(),
+            }));
+        }
+        if self.building {
+            if !force_refresh
+                && let Some(existing) = self
+                    .cache
+                    .as_ref()
+                    .filter(|existing| key_scope(&existing.key) == key_scope(key))
+            {
+                return UsageSpendBuildClaim::Reuse(Box::new(BuiltUsageSpendSummary {
+                    key: existing.key.clone(),
+                    summary: existing.summary.clone(),
+                    model_sources: existing.model_sources.clone(),
+                    refresh_owner: None,
+                }));
+            }
+            return UsageSpendBuildClaim::Wait;
+        }
+        self.building = true;
+        UsageSpendBuildClaim::Build
+    }
+
+    fn release_build(&mut self) {
+        self.building = false;
     }
 }
 
@@ -260,9 +351,11 @@ fn clear_usage_spend_refresh_if_owned(owner: &UsageSpendRefreshOwner) {
     }
 }
 
+#[derive(Debug)]
 struct BuiltUsageSpendSummary {
     key: String,
     summary: UsageSpendSummary,
+    model_sources: Vec<SpendModelSource>,
     refresh_owner: Option<UsageSpendRefreshOwner>,
 }
 
@@ -297,10 +390,13 @@ pub async fn get_usage_spend_summary(
         .lock()
         .map_err(|e| e.to_string())
         .map(|guard| guard.provider_cache.clone())?;
-    let current_key = usage_spend_cache_key(
-        &current_cached,
-        period,
-        &codexbar::settings::Settings::load(),
+    let current_settings = codexbar::settings::Settings::load();
+    let current_key = usage_spend_cache_key(&current_cached, period, &current_settings);
+    // Hidden sources are not part of the cache key. The Models view is ranked from
+    // the cached sources on every read, so a hidden-list change never rescans.
+    let model_groups = model_groups_for_view(
+        &built.model_sources,
+        &current_settings.spend_dashboard_hidden_source_ids,
     );
     if current_key != built.key {
         if let Some(owner) = built.refresh_owner.as_ref() {
@@ -308,9 +404,12 @@ pub async fn get_usage_spend_summary(
         }
         let mut summary = built.summary;
         clear_summary_refreshing(&mut summary);
+        summary.model_groups = model_groups;
         return Ok(summary);
     }
-    Ok(built.summary)
+    let mut summary = built.summary;
+    summary.model_groups = model_groups;
+    Ok(summary)
 }
 
 /// Refreshes models.dev prices for the OpenCodex ledger when this request
@@ -354,29 +453,44 @@ fn build_usage_spend_summary_cached(
 ) -> Result<BuiltUsageSpendSummary, String> {
     let settings = codexbar::settings::Settings::load();
     let key = usage_spend_cache_key(cached, period, &settings);
-    {
-        let guard = usage_spend_coordinator()
-            .lock()
-            .map_err(|error| error.to_string())?;
-        if let Some(existing) = guard.reusable(&key, force_refresh) {
-            return Ok(BuiltUsageSpendSummary {
-                key: existing.key.clone(),
-                summary: existing.summary.clone(),
-                refresh_owner: existing.refresh_owner.clone(),
-            });
-        }
-    }
     let owner = {
         let mut coordinator = usage_spend_coordinator()
             .lock()
             .map_err(|error| error.to_string())?;
-        coordinator.begin(key.clone())
+        let deadline = Instant::now() + USAGE_SPEND_BUILD_WAIT;
+        loop {
+            match coordinator.claim_build(&key, force_refresh) {
+                UsageSpendBuildClaim::Reuse(built) => return Ok(*built),
+                UsageSpendBuildClaim::Build => break coordinator.begin(key.clone()),
+                UsageSpendBuildClaim::Wait => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(
+                            "Usage & Spend is still being built; try again shortly.".to_string()
+                        );
+                    }
+                    coordinator = USAGE_SPEND_BUILD_FINISHED
+                        .wait_timeout(coordinator, remaining)
+                        .map_err(|error| error.to_string())?
+                        .0;
+                }
+            }
+        }
     };
-    let summary = build_usage_spend_summary(cached, period, &settings, force_refresh);
+    // Declared before the coordinator guard below, so it is dropped after it.
+    let _build_slot = UsageSpendBuildSlot;
+    let (summary, model_sources) =
+        build_usage_spend_summary(cached, period, &settings, force_refresh);
     let refreshing = summary_is_refreshing(&summary);
-    let codex_scan_pause_reason =
-        codexbar::core::JsonlScanner::load_cache_status(codexbar::core::ProviderId::Codex, None)
-            .codex_scan_pause_reason;
+    // The owner claim may write codex-v1.owner.json beside the legacy artifact.
+    let codex_scan_pause_reason = codexbar::core::JsonlScanner::load_cache_status_at(
+        codexbar::core::ProviderId::Codex,
+        &codexbar::core::CodexHomeScope::current().map_or_else(
+            || codexbar::core::JsonlScanner::cache_path(codexbar::core::ProviderId::Codex, None),
+            |scope| scope.artifact_path(None),
+        ),
+    )
+    .codex_scan_pause_reason;
 
     let mut coordinator = usage_spend_coordinator()
         .lock()
@@ -393,6 +507,7 @@ fn build_usage_spend_summary_cached(
         return Ok(BuiltUsageSpendSummary {
             key,
             summary,
+            model_sources,
             refresh_owner: Some(owner),
         });
     }
@@ -403,13 +518,26 @@ fn build_usage_spend_summary_cached(
     coordinator.cache = Some(CachedUsageSpendSummary {
         key: key.clone(),
         summary: summary.clone(),
+        model_sources: model_sources.clone(),
         refresh_owner: refresh_owner.clone(),
     });
     Ok(BuiltUsageSpendSummary {
         key,
         summary,
+        model_sources,
         refresh_owner,
     })
+}
+
+/// Separates the scope of a cache key from its provider revisions. The period
+/// identity contains `|`, so the scope cannot be found by counting those.
+const KEY_REVISIONS_SEPARATOR: char = '\u{1f}';
+
+/// The part of a cache key before the provider revisions: the day, the
+/// reporting period and the hidden-source and privacy settings.
+fn key_scope(key: &str) -> &str {
+    key.split_once(KEY_REVISIONS_SEPARATOR)
+        .map_or(key, |(scope, _)| scope)
 }
 
 fn usage_spend_cache_key(
@@ -460,12 +588,13 @@ fn usage_spend_cache_key_with_privacy(
         .collect();
     revisions.sort();
     format!(
-        "{}|{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}{}{}",
         chrono::Local::now().date_naive(),
         period_identity,
         include_opencodex,
         hide_native,
         hide_personal_info,
+        KEY_REVISIONS_SEPARATOR,
         revisions.join(";")
     )
 }

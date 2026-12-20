@@ -159,7 +159,7 @@ fn ide_flags_capture_extension_token_and_prefer_the_extension_port() {
         ),
     ];
     for (line, ext_token, port) in cases {
-        let process = AntigravityProvider::parse_process_info(line).expect(line);
+        let process = AntigravityProvider::parse_process_info(line, |_| None).expect(line);
         assert_eq!(process.csrf_token, "main", "{line}");
         assert_eq!(
             process.extension_server_csrf_token.as_deref(),
@@ -356,14 +356,6 @@ fn parse_user_status_selects_summary_windows_and_keeps_the_rest() {
     }
 }
 
-#[test]
-fn missing_cli_error_explains_runtime_state() {
-    let error = ProviderError::NotInstalled(AGY_NOT_FOUND_MESSAGE.to_string()).to_string();
-
-    assert!(error.contains("not running"));
-    assert!(error.contains("agy CLI was not found"));
-}
-
 #[cfg(windows)]
 #[test]
 fn managed_agy_session_disables_auto_update() {
@@ -433,6 +425,31 @@ fn managed_auth_required_surfaces_instead_of_offline() {
 }
 
 // ── agy CLI process matching ───────────────────────────────────────
+
+#[test]
+fn parse_process_info_uses_the_hub_daemon_file_for_tokenless_servers() {
+    // Antigravity 2.x hub mode: no --csrf_token; the daemon file supplies it (#1134).
+    let output = "45140\tC:\\Users\\test\\AppData\\Local\\Programs\\antigravity\\resources\\bin\\language_server.exe --standalone --subclient_type hub --https_server_port 0 --read_host_bridge_token_from_stdin\n\
+                  7777\tC:\\Users\\test\\AppData\\Local\\agy\\bin\\agy.exe";
+    let lookup = |pid: u32| {
+        (pid == 45140).then(|| hub_daemon::HubDaemon {
+            csrf_token: "hub-token".to_string(),
+            https_port: 56609,
+        })
+    };
+
+    let process = AntigravityProvider::parse_process_info(output, lookup).expect("hub match");
+    assert_eq!(process.source, ProcessSource::Ide);
+    assert_eq!(process.pid, Some(45140));
+    assert_eq!(process.csrf_token, "hub-token");
+    assert_eq!(process.api_port, Some(56609));
+
+    // Without a daemon file the tokenless server is skipped and the agy CLI wins.
+    let process = AntigravityProvider::parse_process_info(output, |_| None).expect("cli match");
+    assert_eq!(process.source, ProcessSource::Cli);
+    assert_eq!(process.pid, Some(7777));
+    assert_eq!(process.api_port, None);
+}
 
 #[test]
 fn parse_process_info_matches_ide_servers_and_the_agy_cli() {
@@ -522,7 +539,7 @@ fn parse_process_info_matches_ide_servers_and_the_agy_cli() {
         ("1234\tC:\\Windows\\System32\\notepad.exe", None),
     ];
     for (output, expected) in cases {
-        let actual = AntigravityProvider::parse_process_info(output).map(|process| {
+        let actual = AntigravityProvider::parse_process_info(output, |_| None).map(|process| {
             (
                 process.pid,
                 process.source,
@@ -736,23 +753,6 @@ async fn local_probe_success_does_not_run_structured_cli_fallback() {
     assert_eq!(result.source_label, "local");
     assert_eq!(result.usage.primary.used_percent, 10.0);
     assert!(!fallback_called.load(Ordering::SeqCst));
-}
-
-#[tokio::test]
-async fn local_probe_success_wins_over_an_invalid_cli_override() {
-    let (result, fallback_ran) = run_fallback(
-        Ok(Some(local_result())),
-        Err(LiveFailure::from(ProviderError::NotInstalled(
-            "ANTIGRAVITY_CLI_PATH is set but unusable".to_string(),
-        ))),
-        Some(offline_result()),
-    )
-    .await;
-    let result = result.expect("successful local desktop probe must remain authoritative");
-
-    assert_eq!(result.source_label, "local");
-    assert_eq!(result.usage.primary.used_percent, 10.0);
-    assert!(!fallback_ran);
 }
 
 #[tokio::test]

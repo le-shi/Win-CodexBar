@@ -16,12 +16,23 @@ import type { WayfinderUsageSnapshot } from "./WayfinderUsageSnapshot";
 /**
  * A frontend-friendly snapshot of one provider's usage data.
  */
-export type ProviderUsageSnapshot = { tertiaryLabel: string | null, providerId: string, displayName: string, primary: RateWindowSnapshot, primaryLabel: string | null, secondary: RateWindowSnapshot | null, secondaryLabel: string | null, 
+export type ProviderUsageSnapshot = { tertiaryLabel: string | null, 
+/**
+ * Locale key that names the tertiary lane instead of `tertiary_label`
+ * (provider-owned, see `ProviderMetadata::tertiary_label_key`).
+ */
+tertiaryLabelKey?: string, providerId: string, displayName: string, primary: RateWindowSnapshot, primaryLabel: string | null, secondary: RateWindowSnapshot | null, secondaryLabel: string | null, 
 /**
  * Locale key that names the secondary lane instead of `secondary_label`
  * (provider-owned, see `UsageSnapshot::secondary_label_key`).
  */
-secondaryLabelKey?: string, modelSpecific: RateWindowSnapshot | null, tertiary: RateWindowSnapshot | null, extraRateWindows: Array<NamedRateWindowSnapshot>, inventory?: Array<ProviderInventoryItemSnapshot>, displayDetails?: Array<ProviderDisplayDetailSnapshot>, cost: CostSnapshotBridge | null, planName: string | null, accountEmail: string | null, 
+secondaryLabelKey?: string, modelSpecific: RateWindowSnapshot | null, tertiary: RateWindowSnapshot | null, extraRateWindows: Array<NamedRateWindowSnapshot>, inventory?: Array<ProviderInventoryItemSnapshot>, displayDetails?: Array<ProviderDisplayDetailSnapshot>, 
+/**
+ * Short balance text for a balance-only provider (upstream
+ * `balanceOnly`); the tray status and float bar show it in place of a
+ * percentage. Absent for metered providers and when no balance is known.
+ */
+balanceText?: string, cost: CostSnapshotBridge | null, planName: string | null, accountEmail: string | null, 
 /**
  * Header-only label of the active token account (upstream shows it when
  * the provider reports no email). Never used for history or warning keys.
@@ -42,7 +53,12 @@ paceAuthoritative?: boolean,
  * The quota percentages are a local estimate (upstream
  * `dataConfidence == .estimated`); percent surfaces prefix them with `~`.
  */
-quotaEstimated?: boolean, accountOrganization: string | null, trayStatusLabel: string | null, fetchDurationMs: number | null, wayfinderUsage: WayfinderUsageSnapshot | null, 
+quotaEstimated?: boolean, 
+/**
+ * The card shows a cached reading because the latest quota refresh failed.
+ * Sent only when true, so fresh snapshots keep the same wire shape.
+ */
+quotaRefreshFailed?: boolean, accountOrganization: string | null, trayStatusLabel: string | null, fetchDurationMs: number | null, wayfinderUsage: WayfinderUsageSnapshot | null, 
 /**
  * Per-day OpenAI Admin API history for the daily usage chart.
  */

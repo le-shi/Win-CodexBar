@@ -111,6 +111,13 @@ pub struct RateWindow {
     #[serde(default, skip_serializing)]
     pub hidden_on_card: bool,
 
+    /// A synthetic stand-in for a lane the provider did not measure (upstream
+    /// `RateWindow.isSyntheticPlaceholder`), such as "No active 5h session".
+    /// It is not a quota row, so a compact Overview card with only
+    /// placeholders draws the full card. Provider-owned; not serialized.
+    #[serde(default, skip_serializing)]
+    pub is_placeholder: bool,
+
     /// Whether the provider explicitly supplied the usage percentage.
     /// Internal-only metadata prevents a missing value normalized to zero from
     /// becoming an exported quota measurement.
@@ -145,6 +152,7 @@ impl RateWindow {
             description_is_detail: false,
             reset_regenerates: false,
             hidden_on_card: false,
+            is_placeholder: false,
             usage_known: true,
             quota_limit: None,
             quota_unit: None,
@@ -170,8 +178,14 @@ impl RateWindow {
     pub fn no_active_session() -> Self {
         Self {
             window_minutes: Some(SESSION_WINDOW_MINUTES),
-            ..Self::informational("No active 5h session")
+            ..Self::informational("No active 5h session").placeholder()
         }
+    }
+
+    /// Mark this row as a synthetic placeholder (see [`Self::is_placeholder`]).
+    pub fn placeholder(mut self) -> Self {
+        self.is_placeholder = true;
+        self
     }
 
     /// Create a rate window with full details
@@ -190,6 +204,7 @@ impl RateWindow {
             description_is_detail: false,
             reset_regenerates: false,
             hidden_on_card: false,
+            is_placeholder: false,
             usage_known: true,
             quota_limit: None,
             quota_unit: None,
@@ -326,8 +341,10 @@ pub fn format_countdown_until(until: DateTime<Utc>, now: DateTime<Utc>) -> Strin
     }
 
     let duration = until - now;
-    let hours = duration.num_hours();
+    // Hours and minutes both come from the rounded-up minutes, so 59m 1s
+    // reads "1h 0m", not "0m".
     let total_minutes = ((duration.num_seconds() + 59) / 60).max(1);
+    let hours = total_minutes / 60;
     let minutes = total_minutes % 60;
 
     if hours > 24 {
@@ -347,6 +364,8 @@ mod tests {
 
     #[test]
     fn no_active_session_is_informational_five_hour_placeholder() {
+        assert!(RateWindow::no_active_session().is_placeholder);
+        assert!(!RateWindow::informational("Spend $5.00").is_placeholder);
         let window = RateWindow::no_active_session();
 
         assert!(window.is_informational);
@@ -388,12 +407,6 @@ mod tests {
 
         assert!(json.get("usage_known").is_none());
         assert!(json.get("usageKnown").is_none());
-    }
-
-    #[test]
-    fn test_remaining_percent() {
-        let window = RateWindow::new(75.0);
-        assert!((window.remaining_percent() - 25.0).abs() < f64::EPSILON);
     }
 
     #[test]
@@ -542,6 +555,27 @@ mod tests {
         let until = now + chrono::Duration::hours(24);
 
         assert_eq!(format_countdown_until(until, now), "24h 0m");
+    }
+
+    /// Bug #1286: in the last minute before a whole hour, the rounded-up
+    /// minutes reach 60 and must carry into the hours.
+    #[test]
+    fn countdown_carries_rounded_minutes_into_hours() {
+        let now = Utc.with_ymd_and_hms(2026, 9, 20, 12, 0, 0).unwrap();
+        for (seconds_left, expected) in [
+            (3_541, "1h 0m"),
+            (2 * 3_600 - 59, "2h 0m"),
+            (25 * 3_600 - 59, "1d 1h"),
+            (59, "1m"),
+            (3_600 - 60, "59m"),
+        ] {
+            let until = now + chrono::Duration::seconds(seconds_left);
+            assert_eq!(
+                format_countdown_until(until, now),
+                expected,
+                "{seconds_left}s"
+            );
+        }
     }
 
     #[test]

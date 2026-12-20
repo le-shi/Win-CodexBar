@@ -24,6 +24,9 @@ use codexbar::spend_contract::{
     CostCoverageCounts, CostProvenance, ImportedSpendSource, LocalCostEstimate, SpendActivityCell,
     SpendContract, SpendDailyPoint, SpendModelRow, SpendTokenMix,
 };
+use codexbar::spend_model_ranking::{
+    SpendModelCurrencyGroup, SpendModelRankingRow, SpendModelShareBasis,
+};
 use codexbar::spend_trend::{
     SpendTrend, SpendTrendDailyPoint, SpendTrendHourSlot, SpendTrendHourlyDay,
     SpendTrendHourlyPoint, SpendTrendSource,
@@ -322,6 +325,21 @@ fn usage_spend_summary_full_wire_shape() {
                 },
             ],
         }],
+        model_groups: vec![SpendModelCurrencyGroup {
+            currency: "USD".into(),
+            basis: Some(SpendModelShareBasis::Cost),
+            partial: false,
+            model_count: 1,
+            collapsed_row_count: 1,
+            rows: vec![SpendModelRankingRow {
+                provider_id: "codex".into(),
+                provider_name: "Codex".into(),
+                model: "gpt-5".into(),
+                cost_usd: Some(12.0),
+                total_tokens: Some(170),
+                share: Some(1.0),
+            }],
+        }],
         trend: Some(SpendTrend {
             start_day: "2026-11-14".into(),
             end_day: "2026-11-20".into(),
@@ -370,6 +388,7 @@ fn usage_spend_summary_empty_wire_shape() {
         cost_tracking_enabled: false,
         token_activity: Vec::new(),
         trend: None,
+        model_groups: Vec::new(),
     };
     assert_wire(
         &summary,
@@ -771,6 +790,13 @@ fn settings_update_full_fixture_populates_every_field() {
     assert!(!debug.contains("None"), "unpopulated field in {debug}");
     assert_eq!(update.copilot_seat_credit_entitlement, Some(Some(300.0)));
     assert_eq!(update.weekly_progress_work_days, Some(Some(5)));
+    assert_eq!(
+        update.provider_accent_colors,
+        Some(std::collections::HashMap::from([(
+            "codex".to_string(),
+            Some("#3B82F6".to_string())
+        )]))
+    );
 }
 
 #[test]

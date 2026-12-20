@@ -21,7 +21,7 @@ pub(crate) use status::{compact_tray_status_label, friendly_provider_error};
 pub(crate) use throughput::ProviderThroughputSnapshot;
 
 use super::*;
-use codexbar::core::BlockedWindows;
+use codexbar::core::{BlockedWindows, ProviderPlanObservation};
 
 // ── Bridge snapshot types ────────────────────────────────────────────
 
@@ -52,6 +52,9 @@ pub struct RateWindowSnapshot {
     /// The window feeds the tray and float bar only; the card draws no row for it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hidden_on_card: bool,
+    /// A synthetic stand-in for an unmeasured lane; the compact Overview does not count it as a quota row.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_placeholder: bool,
     #[serde(default)]
     pub reserve_percent: Option<f64>,
     #[serde(default)]
@@ -127,6 +130,7 @@ impl RateWindowSnapshot {
             description_is_detail: rw.description_is_detail,
             reset_regenerates: rw.reset_regenerates,
             hidden_on_card: rw.hidden_on_card,
+            is_placeholder: rw.is_placeholder,
         }
     }
 
@@ -330,6 +334,7 @@ pub struct SubscriptionMetadataSnapshot {
 
 /// The core cost snapshot as the webview reads it.
 pub(crate) fn cost_snapshot_bridge(c: &codexbar::core::CostSnapshot) -> CostSnapshotBridge {
+    let c = &c.for_card();
     CostSnapshotBridge {
         used: c.used,
         limit: c.limit,
@@ -414,6 +419,11 @@ pub struct ProviderDisplayDetailSnapshot {
 pub struct ProviderUsageSnapshot {
     #[serde(default)]
     pub tertiary_label: Option<String>,
+    /// Locale key that names the tertiary lane instead of `tertiary_label`
+    /// (provider-owned, see `ProviderMetadata::tertiary_label_key`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub tertiary_label_key: Option<String>,
     pub provider_id: String,
     #[serde(default = "default_display_name")]
     pub display_name: String,
@@ -439,10 +449,21 @@ pub struct ProviderUsageSnapshot {
     pub inventory: Vec<ProviderInventoryItemSnapshot>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub display_details: Vec<ProviderDisplayDetailSnapshot>,
+    /// Short balance text for a balance-only provider (upstream
+    /// `balanceOnly`); the tray status and float bar show it in place of a
+    /// percentage. Absent for metered providers and when no balance is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub balance_text: Option<String>,
     #[serde(default)]
     pub cost: Option<CostSnapshotBridge>,
     #[serde(default)]
     pub plan_name: Option<String>,
+    /// Raw plan provenance for the usage_updated hook. Not serialized and not
+    /// persisted: only fresh snapshots reach the hook dispatch.
+    #[serde(default, skip)]
+    #[ts(skip)]
+    pub plan_observation: Option<ProviderPlanObservation>,
     #[serde(default)]
     pub account_email: Option<String>,
     /// Header-only label of the active token account (upstream shows it when
@@ -477,6 +498,10 @@ pub struct ProviderUsageSnapshot {
     /// `dataConfidence == .estimated`); percent surfaces prefix them with `~`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub quota_estimated: bool,
+    /// The card shows a cached reading because the latest quota refresh failed.
+    /// Sent only when true, so fresh snapshots keep the same wire shape.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub quota_refresh_failed: bool,
     #[serde(default)]
     pub account_organization: Option<String>,
     #[serde(default)]
@@ -508,6 +533,7 @@ impl Default for ProviderUsageSnapshot {
     fn default() -> Self {
         Self {
             tertiary_label: None,
+            tertiary_label_key: None,
             provider_id: String::new(),
             display_name: String::new(),
             primary: RateWindowSnapshot::default(),
@@ -522,6 +548,7 @@ impl Default for ProviderUsageSnapshot {
             display_details: Vec::new(),
             cost: None,
             plan_name: None,
+            plan_observation: None,
             account_email: None,
             account_label: None,
             subscription: None,
@@ -533,8 +560,10 @@ impl Default for ProviderUsageSnapshot {
             pace: None,
             pace_authoritative: default_pace_authoritative(),
             quota_estimated: false,
+            quota_refresh_failed: false,
             account_organization: None,
             tray_status_label: None,
+            balance_text: None,
             fetch_duration_ms: None,
             wayfinder_usage: None,
             open_ai_api_usage: None,
@@ -553,11 +582,11 @@ fn default_source_label() -> String {
     "seed".to_string()
 }
 
-fn default_pace_authoritative() -> bool {
+pub(crate) fn default_pace_authoritative() -> bool {
     true
 }
 
-fn is_pace_authoritative(value: &bool) -> bool {
+pub(crate) fn is_pace_authoritative(value: &bool) -> bool {
     *value
 }
 
@@ -735,7 +764,7 @@ impl ProviderUsageSnapshot {
             usage.secondary.as_ref(),
         );
 
-        Self {
+        let mut snapshot = Self {
             provider_id: id.cli_name().to_string(),
             display_name: id.display_name().to_string(),
             primary: primary_snap,
@@ -784,6 +813,11 @@ impl ProviderUsageSnapshot {
                     other => other.to_string(),
                 }
             }),
+            tertiary_label_key: usage
+                .tertiary
+                .as_ref()
+                .and(metadata.tertiary_label_key)
+                .map(str::to_string),
             extra_rate_windows: usage
                 .extra_rate_windows
                 .iter()
@@ -830,6 +864,7 @@ impl ProviderUsageSnapshot {
                 .collect(),
             cost: result.cost.as_ref().map(cost_snapshot_bridge),
             plan_name: usage.login_method.clone(),
+            plan_observation: usage.plan_observation.clone(),
             account_email: usage.account_email.clone(),
             account_label: None,
             subscription: usage
@@ -844,15 +879,19 @@ impl ProviderUsageSnapshot {
             pace,
             pace_authoritative: allows_pace,
             quota_estimated: result.quota_estimated,
+            quota_refresh_failed: false,
             account_organization: usage.account_organization.clone(),
             tray_status_label: None,
+            balance_text: None,
             fetch_duration_ms: None,
             wayfinder_usage: result.wayfinder_usage.clone(),
             open_ai_api_usage: result.open_ai_api_usage.as_ref().map(Into::into),
             throughput: result.throughput.as_ref().map(Into::into),
             session_equivalent_forecast,
             quota_burndown,
-        }
+        };
+        snapshot.balance_text = crate::tray_presentation::balance_only_status_text(&snapshot);
+        snapshot
     }
 
     pub(super) fn from_error(
@@ -961,10 +1000,11 @@ fn quota_burndown_for(
     let histories = codexbar::core::load_persisted_history(provider_id, account_key);
 
     let live = |series: &str, window: &RateWindow| -> Option<QuotaBurndownSnapshot> {
-        let model = codexbar::core::QuotaBurndownModel::build(
+        let model = codexbar::core::QuotaBurndownModel::build_with_usage_decrease_tolerance(
             &series_entries(&histories, series),
             window,
             now,
+            id.usage_decrease_tolerance_percent(),
         )?;
         Some(QuotaBurndownSnapshot {
             series: series.to_string(),

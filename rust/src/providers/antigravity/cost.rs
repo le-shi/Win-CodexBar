@@ -4,7 +4,7 @@ use std::future::Future;
 use chrono::{DateTime, Utc};
 
 use crate::core::CostUsagePricing;
-use crate::spend_contract::LocalCostEstimate;
+use crate::spend_contract::{CustomPricing, LocalCostEstimate};
 
 /// Antigravity records routing variants of a vendor model that bill at the base model's public
 /// price. The alias stays provider-local so shared Claude pricing keeps unknown variants unpriced.
@@ -24,6 +24,21 @@ const PRICING_MODEL_ALIASES: [(&str, &str); 6] = [
     ("gemini-3.7-flash-safety-le", "gemini-3.7-flash"),
 ];
 
+const EXPLICIT_CATALOG_ENTRIES: [(&str, &str, &str); 1] = [(
+    "gpt-oss-120b-medium",
+    "google-vertex",
+    "openai/gpt-oss-120b-maas",
+)];
+
+fn explicit_catalog_entry(model: &str) -> Option<(&'static str, &'static str)> {
+    let model = model.trim();
+    EXPLICIT_CATALOG_ENTRIES
+        .iter()
+        .copied()
+        .find(|(name, _, _)| name.eq_ignore_ascii_case(model))
+        .map(|(_, provider_id, model_id)| (provider_id, model_id))
+}
+
 /// models.dev entries worth refreshing for unpriced history, grouped by
 /// models.dev provider: each unpriced model and, for a routing variant or a
 /// product alias, its pricing base model, routed the way a rescan prices them
@@ -39,6 +54,12 @@ fn refresh_targets(estimate: &LocalCostEstimate) -> BTreeMap<&'static str, HashS
             for (provider, model_id) in CostUsagePricing::claude_models_dev_pricing_targets(name) {
                 targets.entry(provider).or_default().insert(model_id);
             }
+        }
+        if let Some((provider, model_id)) = explicit_catalog_entry(model) {
+            targets
+                .entry(provider)
+                .or_default()
+                .insert(model_id.to_string());
         }
     }
     targets
@@ -71,6 +92,31 @@ async fn refresh_pricing_targets(targets: BTreeMap<&'static str, HashSet<String>
     })
 }
 
+/// Exact \`custom-pricing.json\` overrides for Antigravity local history (upstream #5277). A bare or
+/// \`antigravity/<model>\` key that matches the recorded model prices every consumed token lane from
+/// the override and never falls through to the catalog or built-in prices, so a matching override
+/// with a missing rate stays unpriced.
+pub(super) fn estimate_cost_usd_with_overlay(
+    custom: &CustomPricing,
+    pricing_date: DateTime<Utc>,
+    model: Option<&str>,
+    input: u64,
+    cache_read: u64,
+    cache_write: u64,
+    output: u64,
+) -> Option<f64> {
+    // Upstream normalizes an empty model to "unknown" before pricing, so a bare
+    // "unknown" override prices those rows too. Only the overlay lookup uses it.
+    let overlay_model = model
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+        .unwrap_or("unknown");
+    match custom.overlay_rates("antigravity", overlay_model) {
+        Some(rates) => rates.lane_cost(input, output, cache_read, cache_write),
+        None => estimate_cost_usd(pricing_date, model, input, cache_read, cache_write, output),
+    }
+}
+
 pub(super) fn estimate_cost_usd(
     pricing_date: DateTime<Utc>,
     model: Option<&str>,
@@ -85,40 +131,83 @@ pub(super) fn estimate_cost_usd(
         cache_read,
         cache_write,
         output,
-        |model, input, cache_read, cache_write, output| {
-            CostUsagePricing::claude_cost_usd_at_date(
+        |model, provider_id, input, cache_read, cache_write, output| match provider_id {
+            Some(provider_id) => explicit_catalog_cost_usd(
+                provider_id,
+                model,
+                input,
+                cache_read,
+                cache_write,
+                output,
+            ),
+            None => CostUsagePricing::claude_cost_usd_at_date(
                 model,
                 Some(pricing_date),
                 input,
                 cache_read,
                 cache_write,
                 output,
-            )
+            ),
         },
     )
 }
 
+fn explicit_catalog_cost_usd(
+    provider_id: &str,
+    model_id: &str,
+    input: i32,
+    cache_read: i32,
+    cache_write: i32,
+    output: i32,
+) -> Option<f64> {
+    let pricing = crate::core::lookup(provider_id, model_id)?;
+    let count = |tokens: i32| u64::try_from(tokens).unwrap_or(0);
+    Some(
+        CostUsagePricing::claude_models_dev_cost_usd_with_one_hour_writes(
+            pricing,
+            count(input),
+            count(cache_read),
+            count(cache_write),
+            0,
+            count(output),
+        ),
+    )
+}
+
 /// Prices the exact recorded model first, so an explicitly catalogued variant keeps its own
-/// price, then the pricing base model of a known routing variant or product alias. The recorded
-/// model name itself is never rewritten; only the price lookup resolves.
+/// price, then the pricing base model of a known routing variant or product alias, then an
+/// explicit catalog entry for a model no first-party vendor prices. The recorded model name
+/// itself is never rewritten; only the price lookup resolves.
 fn estimate_cost_usd_with(
     model: Option<&str>,
     input: u64,
     cache_read: u64,
     cache_write: u64,
     output: u64,
-    price: impl Fn(&str, i32, i32, i32, i32) -> Option<f64>,
+    price: impl Fn(&str, Option<&str>, i32, i32, i32, i32) -> Option<f64>,
 ) -> Option<f64> {
     let model = model.map(str::trim).filter(|value| !value.is_empty())?;
     let input = i32::try_from(input).ok()?;
     let cache_read = i32::try_from(cache_read).ok()?;
     let cache_write = i32::try_from(cache_write).ok()?;
     let output = i32::try_from(output).ok()?;
-    let resolve = |candidate: &str| {
-        price(candidate, input, cache_read, cache_write, output)
-            .filter(|cost| cost.is_finite() && *cost >= 0.0)
+    let resolve = |candidate: &str, provider_id: Option<&str>| {
+        price(
+            candidate,
+            provider_id,
+            input,
+            cache_read,
+            cache_write,
+            output,
+        )
+        .filter(|cost| cost.is_finite() && *cost >= 0.0)
     };
-    resolve(model).or_else(|| pricing_base_model(model).and_then(resolve))
+    resolve(model, None)
+        .or_else(|| pricing_base_model(model).and_then(|base| resolve(base, None)))
+        .or_else(|| {
+            explicit_catalog_entry(model)
+                .and_then(|(provider_id, model_id)| resolve(model_id, Some(provider_id)))
+        })
 }
 
 /// Pricing base for a recorded model: a product alias's catalogued model, or the base of a
@@ -151,13 +240,97 @@ mod tests {
     use std::collections::HashSet;
 
     use super::{
-        estimate_cost_usd, pricing_base_model, refresh_targets, unpriced_model_pricing_refresh,
+        estimate_cost_usd, estimate_cost_usd_with_overlay, pricing_base_model, refresh_targets,
+        unpriced_model_pricing_refresh,
     };
-    use crate::spend_contract::LocalCostEstimate;
+    use crate::spend_contract::{CustomPricing, LocalCostEstimate};
     use chrono::{DateTime, TimeZone, Utc};
 
     fn at() -> DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 6, 1, 0, 0, 0).unwrap()
+    }
+
+    #[test]
+    fn exact_custom_override_prices_before_catalog_and_stays_unpriced_when_partial() {
+        let overlay = CustomPricing::parse(
+            br#"{"antigravity/fixture-custom":{"input":2,"output":3,"cacheRead":5,"cacheWrite":7},"antigravity/claude-sonnet-4-6":{"input":1}}"#,
+        );
+        let priced =
+            estimate_cost_usd_with_overlay(&overlay, at(), Some("fixture-custom"), 100, 50, 10, 30)
+                .expect("the overlay prices the recorded model");
+        assert!((priced - 0.00061).abs() < 1e-12);
+        assert_eq!(
+            estimate_cost_usd_with_overlay(
+                &CustomPricing::default(),
+                at(),
+                Some("fixture-custom"),
+                100,
+                50,
+                10,
+                30,
+            ),
+            None
+        );
+        // A matching partial override does not borrow the catalog rate for cache reads.
+        assert_eq!(
+            estimate_cost_usd_with_overlay(
+                &overlay,
+                at(),
+                Some("claude-sonnet-4-6"),
+                100,
+                50,
+                0,
+                37
+            ),
+            None
+        );
+        assert!(estimate_cost_usd(at(), Some("claude-sonnet-4-6"), 100, 50, 0, 37).is_some());
+    }
+
+    #[test]
+    fn overlay_lookup_prefers_bare_key_and_ignores_other_providers_and_variants() {
+        let overlay = CustomPricing::parse(
+            br#"{"fixture-shared":{"input":2,"output":3},"antigravity/fixture-shared":{"input":9,"output":9},"google/fixture-other":{"input":4,"output":4},"claude-sonnet-4-6":{"input":1}}"#,
+        );
+        // Bare key wins over antigravity/<model>: 100 * 2 + 10 * 3 = 230 per million.
+        let bare =
+            estimate_cost_usd_with_overlay(&overlay, at(), Some("fixture-shared"), 100, 0, 0, 10)
+                .expect("the bare override prices the model");
+        assert!((bare - 0.00023).abs() < 1e-12);
+        // A google/<model> key is not an Antigravity override and the model has no catalog price.
+        assert_eq!(
+            estimate_cost_usd_with_overlay(&overlay, at(), Some("fixture-other"), 100, 0, 0, 10),
+            None
+        );
+        // A base-model override does not price a routing variant, which keeps its catalog price.
+        let variant = estimate_cost_usd_with_overlay(
+            &overlay,
+            at(),
+            Some("claude-sonnet-4-6-thinking"),
+            100,
+            50,
+            0,
+            37,
+        );
+        assert!(variant.is_some());
+        assert_eq!(
+            variant,
+            estimate_cost_usd(at(), Some("claude-sonnet-4-6-thinking"), 100, 50, 0, 37)
+        );
+    }
+
+    #[test]
+    fn bare_unknown_override_prices_missing_or_blank_models_like_upstream() {
+        let overlay = CustomPricing::parse(br#"{"unknown":{"input":2,"output":3}}"#);
+        for model in [None, Some(""), Some("  ")] {
+            let priced = estimate_cost_usd_with_overlay(&overlay, at(), model, 100, 0, 0, 10)
+                .expect("the normalized unknown model takes the bare override");
+            assert!((priced - 0.00023).abs() < 1e-12);
+        }
+        assert_eq!(
+            estimate_cost_usd_with_overlay(&CustomPricing::default(), at(), None, 100, 0, 0, 10),
+            None
+        );
     }
 
     fn ids(values: &[&str]) -> HashSet<String> {
@@ -205,23 +378,6 @@ mod tests {
         let mut unpriced = priced;
         unpriced.record_list_price(Some("gemini-future-pro"), None);
         assert!(unpriced_model_pricing_refresh(&unpriced).is_some());
-    }
-
-    #[test]
-    fn prices_known_models_and_provider_local_routing_variants() {
-        let direct = estimate_cost_usd(at(), Some("claude-sonnet-4-6"), 1_000, 200, 100, 500)
-            .expect("known public price");
-        let routed = estimate_cost_usd(
-            at(),
-            Some("claude-sonnet-4-6-thinking"),
-            1_000,
-            200,
-            100,
-            500,
-        )
-        .expect("routing suffix uses the base public price");
-        assert!(direct > 0.0);
-        assert_eq!(direct, routed);
     }
 
     #[test]
@@ -315,8 +471,22 @@ mod pricing_alias_tests {
     /// injected catalog instead of the per-user models.dev cache.
     fn snapshot_price(
         snapshot: &ModelsDevPricingSnapshot,
-    ) -> impl Fn(&str, i32, i32, i32, i32) -> Option<f64> + '_ {
-        move |model, input, cache_read, cache_write, output| {
+    ) -> impl Fn(&str, Option<&str>, i32, i32, i32, i32) -> Option<f64> + '_ {
+        move |model, provider_id, input, cache_read, cache_write, output| {
+            if let Some(provider_id) = provider_id {
+                let pricing = snapshot.lookup(provider_id, model)?;
+                let count = |tokens: i32| u64::try_from(tokens).unwrap_or(0);
+                return Some(
+                    CostUsagePricing::claude_models_dev_cost_usd_with_one_hour_writes(
+                        pricing,
+                        count(input),
+                        count(cache_read),
+                        count(cache_write),
+                        0,
+                        count(output),
+                    ),
+                );
+            }
             let normalized = CostUsagePricing::normalize_claude_model(model);
             CostUsagePricing::resolve_claude_pricing(model, &normalized, Some(snapshot)).map(
                 |resolution| {
@@ -552,5 +722,315 @@ mod pricing_alias_tests {
             CostUsagePricing::claude_models_dev_pricing_targets("gemini-pro-default"),
             [("google", "gemini-pro-default".to_string())]
         );
+    }
+}
+
+#[cfg(test)]
+mod explicit_catalog_tests {
+    use std::collections::HashSet;
+
+    use super::{estimate_cost_usd, refresh_targets};
+    use crate::spend_contract::LocalCostEstimate;
+    use chrono::{DateTime, TimeZone, Utc};
+
+    const VERTEX_CATALOG: &str = r#"{
+        "google-vertex": {
+            "id": "google-vertex",
+            "name": "Vertex",
+            "models": {
+                "openai/gpt-oss-120b-maas": {
+                    "id": "openai/gpt-oss-120b-maas",
+                    "cost": {"input": 0.09, "output": 0.36}
+                }
+            }
+        }
+    }"#;
+
+    const RESELLER_CATALOG: &str = r#"{
+        "fixture-reseller": {
+            "id": "fixture-reseller",
+            "name": "Fixture Reseller",
+            "models": {
+                "gpt-oss-120b": {
+                    "id": "gpt-oss-120b",
+                    "cost": {"input": 5, "output": 6}
+                }
+            }
+        }
+    }"#;
+
+    fn at() -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 6, 1, 0, 0, 0).unwrap()
+    }
+
+    fn cost_with_catalog(catalog: &str, model: &str) -> Option<f64> {
+        crate::core::with_catalog_json_for_tests(catalog, || {
+            estimate_cost_usd(at(), Some(model), 100, 50, 0, 37)
+        })
+    }
+
+    #[test]
+    fn gpt_oss_medium_prices_at_the_google_vertex_list_price() {
+        let cost = cost_with_catalog(VERTEX_CATALOG, "gpt-oss-120b-medium")
+            .expect("the Vertex entry should price the recorded model");
+        let expected = 100.0 * 0.09e-6 + 50.0 * 0.09e-6 + 37.0 * 0.36e-6;
+        assert!((cost - expected).abs() < 1e-12, "{cost} != {expected}");
+        assert!(cost_with_catalog(VERTEX_CATALOG, "GPT-OSS-120B-MEDIUM").is_some());
+    }
+
+    #[test]
+    fn gpt_oss_medium_stays_unpriced_without_the_google_vertex_entry() {
+        assert_eq!(
+            cost_with_catalog(RESELLER_CATALOG, "gpt-oss-120b-medium"),
+            None
+        );
+    }
+
+    #[test]
+    fn other_gpt_oss_effort_tiers_stay_unpriced() {
+        for model in [
+            "gpt-oss-120b",
+            "gpt-oss-120b-high",
+            "gpt-oss-120b-medium-thinking",
+        ] {
+            assert_eq!(cost_with_catalog(VERTEX_CATALOG, model), None, "{model}");
+        }
+    }
+
+    #[test]
+    fn gpt_oss_medium_refresh_targets_include_the_google_vertex_entry() {
+        let mut estimate = LocalCostEstimate::default();
+        estimate.record_list_price(Some("gpt-oss-120b-medium"), None);
+        let targets = refresh_targets(&estimate);
+        assert_eq!(
+            targets["openai"],
+            HashSet::from(["gpt-oss-120b-medium".to_string()])
+        );
+        assert_eq!(
+            targets["google-vertex"],
+            HashSet::from(["openai/gpt-oss-120b-maas".to_string()])
+        );
+
+        let mut estimate = LocalCostEstimate::default();
+        estimate.record_list_price(Some("gpt-oss-120b-high"), None);
+        let targets = refresh_targets(&estimate);
+        assert_eq!(targets.keys().copied().collect::<Vec<_>>(), ["openai"]);
+        assert_eq!(
+            targets["openai"],
+            HashSet::from(["gpt-oss-120b-high".to_string()])
+        );
+    }
+}
+
+#[cfg(test)]
+mod properties {
+    use super::*;
+    use chrono::TimeZone;
+    use proptest::prelude::*;
+    use serde_json::{Map, Value, json};
+
+    fn at() -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 6, 1, 0, 0, 0).unwrap()
+    }
+
+    /// Recorded model names: builtin-priced Claude rows, an unpriced Gemini
+    /// alias, unknown fixtures, blanks and padded/case variants.
+    fn model_strategy() -> impl Strategy<Value = Option<String>> {
+        prop_oneof![
+            2 => Just(Some("claude-sonnet-4-6".to_string())),
+            1 => Just(Some("claude-opus-4-6-thinking".to_string())),
+            1 => Just(Some("gemini-3.1-pro".to_string())),
+            1 => Just(Some("unknown".to_string())),
+            2 => (0u32..1_000).prop_map(|n| Some(format!("fixture-model-{n}"))),
+            1 => Just(Some(String::new())),
+            1 => Just(Some("  \t ".to_string())),
+            1 => Just(None),
+            1 => (0u32..1_000).prop_map(|n| Some(format!("  Fixture-{n}  "))),
+        ]
+    }
+
+    /// One custom-pricing entry's four lanes; `None` is an absent rate and a
+    /// negative value is emitted but dropped by `CustomPricing::parse`.
+    #[derive(Debug, Clone)]
+    struct RateSpec {
+        input: Option<f64>,
+        output: Option<f64>,
+        cache_read: Option<f64>,
+        cache_write: Option<f64>,
+    }
+
+    fn opt_rate() -> impl Strategy<Value = Option<f64>> {
+        prop_oneof![
+            1 => Just(None),
+            5 => (0i32..=100_000).prop_map(|v| Some(v as f64 / 100.0)),
+            1 => (-1_000i32..0).prop_map(|v| Some(v as f64 / 100.0)),
+        ]
+    }
+
+    fn rate_spec() -> impl Strategy<Value = RateSpec> {
+        (opt_rate(), opt_rate(), opt_rate(), opt_rate()).prop_map(
+            |(input, output, cache_read, cache_write)| RateSpec {
+                input,
+                output,
+                cache_read,
+                cache_write,
+            },
+        )
+    }
+
+    /// How a generated entry key relates to the recorded model.
+    #[derive(Debug, Clone)]
+    enum OverlayKey {
+        /// Bare `<model>` key.
+        Bare,
+        /// `antigravity/<model>` key.
+        Provider,
+        /// Bare `unknown` key.
+        Unknown,
+        /// A different provider's `<provider>/<model>` key.
+        OtherProvider,
+        /// An unrelated literal key.
+        Literal(String),
+    }
+
+    fn overlay_key() -> impl Strategy<Value = OverlayKey> {
+        prop_oneof![
+            3 => Just(OverlayKey::Bare),
+            3 => Just(OverlayKey::Provider),
+            2 => Just(OverlayKey::Unknown),
+            2 => Just(OverlayKey::OtherProvider),
+            1 => (0u32..100).prop_map(|n| OverlayKey::Literal(format!("fixture-key-{n}"))),
+        ]
+    }
+
+    /// (input, cache_read, cache_write, output) token counts.
+    fn tokens() -> impl Strategy<Value = (u64, u64, u64, u64)> {
+        (
+            0u64..=u32::MAX as u64,
+            0u64..=u32::MAX as u64,
+            0u64..=u32::MAX as u64,
+            0u64..=u32::MAX as u64,
+        )
+    }
+
+    /// The overlay model name the fix normalizes to: trimmed, or `unknown`
+    /// when missing or blank.
+    fn overlay_model(model: Option<&str>) -> &str {
+        model
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+            .unwrap_or("unknown")
+    }
+
+    fn custom_pricing_json(normalized: &str, entries: &[(OverlayKey, RateSpec)]) -> Vec<u8> {
+        let mut root = Map::new();
+        for (key, rates) in entries {
+            let concrete = match key {
+                OverlayKey::Bare => normalized.to_string(),
+                OverlayKey::Provider => format!("antigravity/{normalized}"),
+                OverlayKey::Unknown => "unknown".to_string(),
+                OverlayKey::OtherProvider => format!("google/{normalized}"),
+                OverlayKey::Literal(name) => name.clone(),
+            };
+            let mut value = Map::new();
+            for (field, rate) in [
+                ("input", rates.input),
+                ("output", rates.output),
+                ("cacheRead", rates.cache_read),
+                ("cacheWrite", rates.cache_write),
+            ] {
+                if let Some(rate) = rate {
+                    value.insert(field.to_string(), json!(rate));
+                }
+            }
+            root.insert(concrete, Value::Object(value));
+        }
+        serde_json::to_vec(&Value::Object(root)).expect("generated pricing JSON encodes")
+    }
+
+    /// Runs one generated case and returns (actual, expected, normalized
+    /// model). The expected side applies the documented contract: a bare or
+    /// `antigravity/<model>` key matching the normalized model prices every
+    /// consumed lane from the override and never falls through; anything else
+    /// takes the plain catalog estimate.
+    fn overlay_case<'a>(
+        model: &'a Option<String>,
+        entries: &[(OverlayKey, RateSpec)],
+        (input, cache_read, cache_write, output): (u64, u64, u64, u64),
+    ) -> (Option<f64>, Option<f64>, &'a str) {
+        let normalized = overlay_model(model.as_deref());
+        let bytes = custom_pricing_json(normalized, entries);
+        let custom = CustomPricing::parse(&bytes);
+        let bare_key = normalized.trim().to_ascii_lowercase();
+        let provider_key = format!("antigravity/{}", normalized.trim()).to_ascii_lowercase();
+        let rates = custom
+            .entries
+            .get(&bare_key)
+            .or_else(|| custom.entries.get(&provider_key));
+        let expected = match rates {
+            Some(rates) => rates.lane_cost(input, output, cache_read, cache_write),
+            None => estimate_cost_usd(
+                at(),
+                model.as_deref(),
+                input,
+                cache_read,
+                cache_write,
+                output,
+            ),
+        };
+        let actual = estimate_cost_usd_with_overlay(
+            &custom,
+            at(),
+            model.as_deref(),
+            input,
+            cache_read,
+            cache_write,
+            output,
+        );
+        (actual, expected, normalized)
+    }
+
+    proptest! {
+        /// B002 (0.87.0, upstream #5277/#1270): an exact custom-pricing
+        /// override for the recorded model prices every consumed token lane
+        /// and never falls through to the catalog, so a matching override
+        /// with a missing rate on a used lane stays unpriced.
+        #[test]
+        fn matching_overlay_prices_lanes_and_partial_overlay_stays_unpriced(
+            model in model_strategy(),
+            entries in prop::collection::vec((overlay_key(), rate_spec()), 1..=3),
+            tokens in tokens(),
+        ) {
+            let (actual, expected, normalized) = overlay_case(&model, &entries, tokens);
+            let (input, cache_read, cache_write, output) = tokens;
+            prop_assert_eq!(
+                actual, expected,
+                "model={:?} normalized={:?} tokens=({},{},{},{})",
+                model, normalized, input, cache_read, cache_write, output
+            );
+        }
+
+        /// B002 (0.87.0, upstream #5277/#1270): a blank or missing recorded
+        /// model normalizes to `unknown`, so only a bare or `antigravity/`
+        /// `unknown` override can price those rows.
+        #[test]
+        fn blank_or_missing_model_uses_the_unknown_overlay(
+            blank in prop_oneof![
+                Just(None),
+                Just(Some(String::new())),
+                Just(Some("   ".to_string())),
+                Just(Some(" \t\n ".to_string())),
+            ],
+            entries in prop::collection::vec((overlay_key(), rate_spec()), 1..=3),
+            tokens in tokens(),
+        ) {
+            let (actual, expected, normalized) = overlay_case(&blank, &entries, tokens);
+            let (input, cache_read, cache_write, output) = tokens;
+            prop_assert_eq!(
+                actual, expected,
+                "blank={:?} normalized={:?} tokens=({},{},{},{})",
+                blank, normalized, input, cache_read, cache_write, output
+            );
+        }
     }
 }

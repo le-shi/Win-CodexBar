@@ -1,6 +1,6 @@
 [package]
 name = "codexbar"
-version = "0.70.0"
+version = "0.87.0"
 edition = "2024"
 authors = ["CodexBar Contributors"]
 description = "Windows and WSL system tray app for monitoring AI provider usage limits"
@@ -25,6 +25,7 @@ tokio = { version = "1", features = ["full"] }
 # (Windows: CurrentUser\Root, which includes machine and Group Policy roots),
 # so TLS-inspecting corporate roots are accepted (#1081).
 reqwest = { version = "0.12", features = ["json", "cookies", "rustls-tls", "rustls-tls-native-roots", "stream", "http2", "system-proxy"], default-features = false }
+rustls-native-certs = "0.8"
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
@@ -76,6 +77,9 @@ regex-lite = "0.1"
 # Which - find executables in PATH
 which = "7"
 
+# Pure-Rust zstd decoder for archived Codex .jsonl.zst rollouts
+ruzstd = "0.9.1"
+
 # Native pseudo-terminal support for interactive CLI probes
 portable-pty = "0.9"
 
@@ -117,13 +121,7 @@ winreg = "0.55"
 tokio-test = "0.4"
 tempfile = "3"
 mockito = "1.4"
-
-[profile.release]
-opt-level = 3
-lto = true
-codegen-units = 1
-strip = true
-panic = "abort"
+proptest = { version = "1.12", default-features = false, features = ["std"] }
 
 [[bin]]
 name = "codexbar"

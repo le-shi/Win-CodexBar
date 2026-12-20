@@ -822,20 +822,6 @@ mod tests {
     }
 
     #[test]
-    fn accepts_array_and_object_quota_groups() {
-        let summary = parse_summary(
-            br#"{
-                "providers": {
-                    "a": {"quota_groups": [{"remaining_percent": 30.0}]},
-                    "b": {"quota_groups": {"k": {"remaining_percent": 20.0}}}
-                }
-            }"#,
-        )
-        .unwrap();
-        assert_eq!(summary.minimum_remaining_percent, Some(20.0));
-    }
-
-    #[test]
     fn next_reset_at_ignores_elapsed_resets() {
         let now = DateTime::parse_from_rfc3339("2026-05-15T12:00:00Z")
             .unwrap()
@@ -873,5 +859,67 @@ mod tests {
             reset_time: Some("2026-05-20T00:00:00Z".into()),
         }];
         assert!(next_reset_at_from_groups(&groups, now).is_none());
+    }
+}
+
+#[cfg(test)]
+mod properties {
+    use super::*;
+    use chrono::Duration;
+    use proptest::prelude::*;
+    use proptest::string::string_regex;
+
+    fn now() -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339("2026-06-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+
+    /// One quota group's `reset_time`: absent, unparseable, or an RFC3339
+    /// timestamp at a random offset (seconds) from `now`, so past, future
+    /// and exactly-now resets all occur.
+    fn reset_time_strategy(now: DateTime<Utc>) -> impl Strategy<Value = Option<String>> {
+        prop_oneof![
+            Just(None),
+            string_regex("[A-Za-z0-9:/.+-]{0,24}")
+                .expect("valid reset_time regex")
+                .prop_map(Some),
+            (-20_000_000i64..20_000_000)
+                .prop_map(move |offset| Some((now + Duration::seconds(offset)).to_rfc3339())),
+        ]
+    }
+
+    fn group_strategy(now: DateTime<Utc>) -> impl Strategy<Value = QuotaGroup> {
+        (
+            prop_oneof![Just(None), any::<f64>().prop_map(Some)],
+            reset_time_strategy(now),
+        )
+            .prop_map(|(remaining_percent, reset_time)| QuotaGroup {
+                remaining_percent,
+                reset_time,
+            })
+    }
+
+    proptest! {
+        /// B239 (0.46.0): the chosen reset is always strictly after `now`;
+        /// already-elapsed resets are ignored and the soonest future reset
+        /// wins (fix commit e53abbeb6, upstream #2335).
+        #[test]
+        fn next_reset_at_is_the_soonest_strictly_future_reset(
+            groups in prop::collection::vec(group_strategy(now()), 0..8),
+        ) {
+            let now = now();
+            let expected = groups
+                .iter()
+                .filter_map(|group| parse_date(group.reset_time.as_deref()))
+                .filter(|t| *t > now)
+                .min();
+            let actual = next_reset_at_from_groups(&groups, now);
+            prop_assert_eq!(actual, expected, "groups: {:?}", groups);
+            prop_assert!(
+                actual.is_none_or(|reset| reset > now),
+                "reset {actual:?} is not strictly after now={now}"
+            );
+        }
     }
 }

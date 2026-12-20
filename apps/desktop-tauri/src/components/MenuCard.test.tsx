@@ -33,6 +33,7 @@ import { formatCreditsNumber } from "../lib/cardCost";
 import { expandOverviewAccountRows } from "../lib/overviewAccountRows";
 // The exact bytes the Rust wire-shape test asserts for get_codex_accounts_state.
 import codexAccountsStateFull from "../../src-tauri/src/commands/bridge/fixtures/codex_accounts_state_full.json";
+import { providerPlaceholder } from "../lib/trayProviders";
 import MenuCard from "./MenuCard";
 
 function rateWindow(
@@ -272,6 +273,23 @@ describe("MenuCard", () => {
     expect(tauriMocks.getCodexAccountsState).not.toHaveBeenCalled();
   });
 
+  it("shows a loading placeholder as a neutral loading line, with no error, copy button or meters", async () => {
+    const { container } = renderCard(providerPlaceholder("codex", "Codex"));
+    expect(await screen.findByText("FetchingProviderData")).toHaveClass("card-header__subtitle");
+    expect(container.querySelector(".card-header__line--error")).toBeNull();
+    expect(container.querySelector(".card-header__error")).toBeNull();
+    expect(container.querySelector(".menu-card__copy-btn")).toBeNull();
+    expect(container.querySelector(".menu-metric__title")).toBeNull();
+    expect(container.querySelector(".menu-card__divider")).toBeNull();
+  });
+
+  it("still shows a real error snapshot as the red error line with its copy button", async () => {
+    const { container } = renderCard(provider("Session expired"));
+    expect(await screen.findByText("Session expired")).toHaveClass("card-header__error");
+    expect(container.querySelector(".card-header__line--error")).not.toBeNull();
+    expect(container.querySelector(".menu-card__copy-btn")).not.toBeNull();
+  });
+
   it("keeps Fireworks vendor API spend visible when local cost summaries are hidden", async () => {
     const snapshot = provider(null, 0);
     snapshot.providerId = "fireworks";
@@ -361,6 +379,69 @@ describe("MenuCard", () => {
 
     const fill = document.querySelector(".menu-metric__progress-fill");
     expect(fill?.getAttribute("width")).toBe("35%");
+  });
+
+  it("tints retained quota bars neutral after a failed quota refresh", async () => {
+    // The retained path clears the error (providers.rs keeps the last good snapshot with error None).
+    const snapshot = provider(null, 35);
+    snapshot.quotaRefreshFailed = true;
+
+    renderCard(snapshot, { showAsUsed: true });
+
+    expect(await screen.findByText("35% used")).toBeInTheDocument();
+    const fill = document.querySelector(".menu-metric__progress-fill");
+    expect(fill?.getAttribute("width")).toBe("35%");
+    expect(fill).toHaveClass("menu-metric__progress-fill--retained");
+  });
+
+  it("keeps the provider tint after a successful refresh", async () => {
+    const snapshot = provider(null, 35);
+    snapshot.quotaRefreshFailed = false;
+
+    renderCard(snapshot, { showAsUsed: true });
+
+    expect(await screen.findByText("35% used")).toBeInTheDocument();
+    const fill = document.querySelector(".menu-metric__progress-fill");
+    expect(fill).not.toBeNull();
+    expect(fill).not.toHaveClass("menu-metric__progress-fill--retained");
+  });
+
+  it("dims the Code Review bar with the quota bars when the quota refresh failed", async () => {
+    const snapshot = provider(null, 35);
+    snapshot.quotaRefreshFailed = true;
+    snapshot.modelSpecific = rateWindow(20);
+
+    renderCard(snapshot, { showAsUsed: true });
+
+    await screen.findByText("35% used");
+    const fills = [...document.querySelectorAll(".menu-metric__progress-fill")];
+    expect(fills.length).toBeGreaterThanOrEqual(2);
+    for (const fill of fills) {
+      expect(fill).toHaveClass("menu-metric__progress-fill--retained");
+    }
+  });
+
+  it("draws no quota bars on an error card, so a retained flag has nothing to dim", async () => {
+    // describeCard.ts sets hasMetrics = !hasError && ..., so an error line hides every bar.
+    // Upstream keeps the bars next to the error; this port does not, so this pins the current layout.
+    const snapshot = provider("Refresh failed", 35);
+    snapshot.quotaRefreshFailed = true;
+
+    renderCard(snapshot, { showAsUsed: true });
+
+    expect((await screen.findAllByText("Refresh failed")).length).toBeGreaterThan(0);
+    expect(document.querySelector(".menu-metric__progress-fill")).toBeNull();
+  });
+
+  it("draws no retained fill for a retained reading at zero percent", async () => {
+    const snapshot = provider(null, 0);
+    snapshot.quotaRefreshFailed = true;
+
+    renderCard(snapshot, { showAsUsed: true });
+
+    await waitFor(() => expect(document.querySelector(".menu-metric__progress-track")).not.toBeNull());
+    expect(document.querySelector(".menu-metric__progress-fill")).toBeNull();
+    expect(document.querySelector(".menu-metric__progress-fill--retained")).toBeNull();
   });
 
   it("shows an additional balance description below the meter and reset time", async () => {
@@ -466,6 +547,21 @@ describe("MenuCard", () => {
     other.secondaryLabel = "Monthly";
     renderCard(other);
     expect(await metricTitle("30-Day")).toBeInTheDocument();
+  });
+
+  it("names the Nous month lane Monthly from its provider key (upstream NousProviderDescriptor)", async () => {
+    tauriMocks.getLocaleStrings.mockResolvedValue(
+      buildBundle({ ProviderLabelMonthly: "Monthly", ProviderMonthly: "30-Day" }),
+    );
+    const nous = provider(null, 20);
+    nous.providerId = "nous";
+    nous.displayName = "Nous Portal";
+    nous.tertiary = rateWindow(50, { windowMinutes: 43_200 });
+    nous.tertiaryLabel = "monthly";
+    nous.tertiaryLabelKey = "ProviderLabelMonthly";
+    renderCard(nous);
+    expect(await metricTitle("Monthly")).toBeInTheDocument();
+    expect(screen.queryByText("30-Day")).not.toBeInTheDocument();
   });
 
   it("shows every quota row in compact Overview (upstream 0.62.0 #2616)", async () => {
@@ -878,6 +974,7 @@ describe("MenuCard", () => {
     snapshot.providerId = "opencodego";
     snapshot.displayName = "OpenCode Go";
     snapshot.sourceLabel = "local estimate";
+    snapshot.paceAuthoritative = false;
     snapshot.primary = rateWindow(12, {
       windowMinutes: 5 * 60,
       resetsAt: new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString(),
@@ -1609,10 +1706,92 @@ describe("MenuCard", () => {
       expect(container.querySelector(".card-extra")).not.toBeNull();
     });
 
+    // Upstream #4332 `usesFullCard`: a placeholder primary is not a metric, so a
+    // compact Overview card with only the placeholder draws the full card.
+    it("draws the full card on the compact Overview when only a placeholder row remains", async () => {
+      const placeholderOnly = claude();
+      placeholderOnly.primary = {
+        ...placeholderOnly.primary,
+        isInformational: true,
+        isPlaceholder: true,
+        resetDescription: "No active 5h session",
+      };
+      const { container, unmount } = renderCard(placeholderOnly, { compactOverview: true });
+      expect(await screen.findByText("2 available")).toBeInTheDocument();
+      expect(screen.getByText("Plan renews: Dec 1, 2026")).toBeInTheDocument();
+      expect(container.querySelector(".card-extra")).not.toBeNull();
+      unmount();
+
+      const quota = renderCard(claude(), { compactOverview: true });
+      await waitFor(() => expect(quota.container.querySelector(".menu-metric__title")).not.toBeNull());
+      expect(quota.container.querySelector(".card-extra")).toBeNull();
+      expect(screen.queryByText("2 available")).not.toBeInTheDocument();
+    });
+
+    it("keeps the compact Overview when a placeholder sits beside a measured row", async () => {
+      const mixed = claude();
+      mixed.primary = { ...mixed.primary, isInformational: true, isPlaceholder: true };
+      mixed.secondary = rateWindow(41, { windowMinutes: 7 * 24 * 60 });
+      mixed.secondaryLabel = "Weekly";
+      const { container } = renderCard(mixed, { compactOverview: true });
+      await waitFor(() => expect(container.querySelectorAll(".menu-metric")).toHaveLength(2));
+      expect(container.querySelector(".card-extra")).toBeNull();
+      expect(screen.queryByText("2 available")).not.toBeInTheDocument();
+      expect(screen.queryByText(/Plan renews:/)).not.toBeInTheDocument();
+    });
+
     it("keeps the plan date off the compact Overview when quota bars are present", async () => {
       const { container } = renderCard(claude(), { compactOverview: true });
       await waitFor(() => expect(container.querySelector(".menu-metric__title")).not.toBeNull());
       expect(screen.queryByText(/Plan renews:/)).not.toBeInTheDocument();
+    });
+  });
+
+  describe("compact Overview full card (upstream #4332)", () => {
+    function spend(used: number): NonNullable<ProviderUsageSnapshot["cost"]> {
+      return {
+        balance: null,
+        balanceUpdatedAt: null,
+        accountId: null,
+        formattedBalance: null,
+        daily: [],
+        alwaysVisible: false,
+        used,
+        limit: null,
+        remaining: null,
+        currencyCode: "USD",
+        period: "Monthly",
+        resetsAt: null,
+        formattedUsed: `${used.toFixed(2)}`,
+        formattedLimit: null,
+      };
+    }
+
+    it("applies to any provider whose only row is a placeholder", async () => {
+      const snapshot = provider(null, 0);
+      snapshot.providerId = "zai";
+      snapshot.displayName = "z.ai";
+      snapshot.primary = { ...snapshot.primary, isInformational: true, isPlaceholder: true };
+      snapshot.displayDetails = [
+        { id: "zai-tier", sectionTitle: null, title: "Plan tier", value: "Pro", secondaryValue: null, progress: null },
+      ];
+      snapshot.cost = spend(3.5);
+      const { container } = renderCard(snapshot, { compactOverview: true });
+      expect(await screen.findByText("Plan tier")).toBeInTheDocument();
+      expect(container.querySelector(".card-extra")).not.toBeNull();
+    });
+
+    it("keeps an informational spend row compact, without repeating the spend", async () => {
+      // Groq console: an informational "Spend" row plus a cost of the same spend.
+      const snapshot = provider(null, 0, { resetDescription: "Spend $5.00" });
+      snapshot.providerId = "groq";
+      snapshot.displayName = "Groq";
+      snapshot.primary = { ...snapshot.primary, isInformational: true };
+      snapshot.cost = spend(5);
+      const { container } = renderCard(snapshot, { compactOverview: true });
+      await waitFor(() => expect(container.querySelector(".menu-metric")).not.toBeNull());
+      expect(container.querySelector(".card-extra")).toBeNull();
+      expect(screen.getAllByText(/5\.00/)).toHaveLength(1);
     });
   });
 
@@ -1677,18 +1856,17 @@ describe("MenuCard", () => {
       expect(screen.queryByText("Extra usage")).not.toBeInTheDocument();
     });
 
-    // Upstream compact Overview rows draw the provider details when a card has no
-    // metrics (MenuCardView+ModelHelpers.swift:378-380) and never the cost block.
-    it("once on the compact Overview, in the Billing rows", async () => {
+    // Upstream #4332: a compact Overview row without metrics draws the full card
+    // (`usesFullCard`), so the Billing row and the Credits block both stay.
+    it("twice on the compact Overview, as on the full card", async () => {
       const { container } = renderCard(lithos(42.37, "$42.37"), { compactOverview: true });
 
       expect(await screen.findByText("Payment card")).toBeInTheDocument();
       const shown = screen.getAllByText(/42\.37/);
-      expect(shown).toHaveLength(1);
-      expect(shown[0]).toHaveTextContent(/^\$42\.37$/);
+      expect(shown).toHaveLength(2);
       expect(shown[0]).toHaveClass("card-kv__value");
+      expect(shown[1]).toHaveClass("card-extra__inline-value");
       expect(container.querySelector(".menu-metric")).toBeNull();
-      expect(container.querySelector(".card-extra")).toBeNull();
       expect(container.querySelector(".menu-card--header-only")).toBeNull();
     });
 

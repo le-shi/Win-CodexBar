@@ -12,6 +12,8 @@ mod cost_pricing;
 pub mod curl_capture;
 mod display_detail;
 mod fetch_context_builder;
+#[cfg(test)]
+pub(crate) use fetch_context_builder::test_browser_cookie;
 mod hook_transition;
 mod hooks;
 
@@ -23,6 +25,7 @@ mod limit_reset_policy;
 mod models_dev_pricing;
 mod models_dev_targets;
 mod openai_dashboard;
+pub mod pace_budget;
 mod pace_capability;
 mod provider;
 mod provider_factory;
@@ -54,7 +57,8 @@ pub use cost_pricing::*;
 pub use curl_capture::*;
 pub use display_detail::*;
 pub use fetch_context_builder::{
-    build_fetch_context, provider_cookie_domain, token_account_session_is_passive,
+    build_fetch_context, manual_cookie_fails_closed, provider_cookie_domain,
+    token_account_session_is_passive,
 };
 pub use hook_transition::*;
 pub use hooks::*;

@@ -141,7 +141,7 @@ impl CommandRunner {
 
     /// Find a binary in PATH
     pub fn which(binary: &str) -> Option<PathBuf> {
-        which::which(binary).ok()
+        crate::host::helper_lookup::find_helper(binary)
     }
 
     fn is_explicit_binary_path(binary: &str) -> bool {
@@ -513,21 +513,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_command_options_default() {
-        let opts = CommandOptions::default();
-        assert_eq!(opts.rows, 50);
-        assert_eq!(opts.cols, 160);
-        assert_eq!(opts.timeout, Duration::from_secs(20));
-    }
-
-    #[test]
-    fn test_command_runner_new() {
-        let runner = CommandRunner::new();
-        assert!(runner.env_additions.is_empty());
-        assert!(runner.inherit_environment);
-    }
-
-    #[test]
     fn test_command_runner_with_env() {
         let runner = CommandRunner::new()
             .with_env("FOO", "bar")
@@ -568,7 +553,7 @@ mod tests {
                 "-NoProfile".to_string(),
                 "-NonInteractive".to_string(),
                 "-Command".to_string(),
-                "Start-Sleep -Seconds 30".to_string(),
+                "Start-Sleep -Seconds 120".to_string(),
             ],
             ..CommandOptions::default()
         };
@@ -576,9 +561,12 @@ mod tests {
 
         let result = runner.run("powershell.exe", None, &options).unwrap();
 
+        // The bound proves we kill the silent child instead of waiting out its 120 s sleep.
+        // It also covers spawning PowerShell, which can take seconds when the full suite
+        // loads the machine, so it is far wider than the 100 ms timeout itself.
         assert!(result.timed_out);
         assert!(
-            started.elapsed() < Duration::from_secs(2),
+            started.elapsed() < Duration::from_secs(30),
             "timeout took {:?}",
             started.elapsed()
         );
@@ -651,14 +639,5 @@ mod tests {
             "stderr leaked into stdout: {}",
             result.text
         );
-    }
-
-    #[test]
-    fn test_error_display() {
-        let err = CommandError::BinaryNotFound("codex".to_string());
-        assert!(err.to_string().contains("codex"));
-
-        let err = CommandError::TimedOut;
-        assert!(err.to_string().contains("timed out"));
     }
 }

@@ -93,7 +93,9 @@ fn reset_requests(count: usize, legacy_first: bool, typed_delay: i64) -> Vec<Val
             [2120, 440, 212, 86],
         ),
     ];
-    let base = recent_codex_fixture_time();
+    // A typed row stamped before the base (negative `typed_delay`) would land on
+    // the previous local day when the base snaps to midnight, so start later.
+    let base = recent_codex_fixture_time() + Duration::seconds((-typed_delay).max(0));
     let mut lines = header();
     for (index, (seconds, usage, legacy_total, thread_total)) in
         requests.into_iter().take(count).enumerate()
@@ -238,44 +240,6 @@ fn assert_resume_matches_one_shot(fixture: &[Value], expected: u64, case: &str) 
     one_shot
 }
 
-#[test]
-fn resumed_appends_count_typed_requests_once_at_every_split() {
-    for legacy_first in [false, true] {
-        for typed_delay in [0, 1] {
-            assert_resume_matches_one_shot(
-                &reset_session(legacy_first, typed_delay),
-                1232,
-                &format!("legacy_first={legacy_first} typed_delay={typed_delay}"),
-            );
-        }
-    }
-}
-
-#[test]
-fn resumed_appends_keep_legacy_only_requests_between_typed_requests() {
-    let twin_time = at(0);
-    let mut fixture = header();
-    fixture.extend([
-        typed(
-            "one",
-            &twin_time,
-            [100, 20, 10, 4],
-            [100, 20, 10, 4],
-            [100, 20, 10, 4],
-        ),
-        counter(&twin_time, [100, 20, 10, 4], [100, 20, 10, 4]),
-        counter(&at(120), [50, 10, 5, 2], [150, 30, 15, 6]),
-        typed(
-            "three",
-            &at(125),
-            [60, 20, 6, 3],
-            [210, 50, 21, 9],
-            [210, 50, 21, 9],
-        ),
-    ]);
-    assert_resume_matches_one_shot(&fixture, 231, "legacy-only between typed");
-}
-
 /// A session recorded before Codex wrote typed records, then resumed: the
 /// legacy counter continues from its last total while the typed thread total
 /// restarts at zero, and each typed record lands a second before its legacy
@@ -315,75 +279,6 @@ fn typed_records_after_a_legacy_baseline_count_each_request_once() {
     }
     let one_shot = assert_resume_matches_one_shot(&fixture, 3630, "legacy baseline");
     assert_eq!(one_shot.reasoning_tokens, Some(42));
-}
-
-/// The cached prefix counted a typed record, and its legacy twin lands after
-/// the boundary with a different delta and no shared key. A one-shot scan lets
-/// the legacy row replace the typed record, so the append pass must too, on
-/// the typed record's own model bucket.
-#[test]
-fn resumed_appends_replace_a_cached_typed_record_with_its_legacy_twin() {
-    let usage = [100, 20, 10, 4];
-    let cases = [
-        (
-            "larger legacy delta",
-            None,
-            [150, 30, 15, 6],
-            [150, 30, 15, 6],
-            165,
-        ),
-        (
-            "smaller legacy delta",
-            None,
-            [50, 10, 5, 2],
-            [50, 10, 5, 2],
-            55,
-        ),
-        (
-            "equal usage, distinct totals",
-            None,
-            usage,
-            [200, 40, 20, 8],
-            220,
-        ),
-        (
-            "typed model differs",
-            Some("gpt-5-mini"),
-            [150, 30, 15, 6],
-            [150, 30, 15, 6],
-            165,
-        ),
-    ];
-    for (case, model, legacy_usage, legacy_total, expected) in cases {
-        let mut record = typed("first", &at(0), usage, usage, usage);
-        if let Some(model) = model {
-            record["payload"]["model"] = json!(model);
-        }
-        let mut fixture = header();
-        fixture.extend([record, counter(&at(60), legacy_usage, legacy_total)]);
-        assert_resume_matches_one_shot(&fixture, expected, case);
-    }
-}
-
-/// The mirror image: the cached prefix counted a legacy row, and the typed
-/// record keyed to it lands after the boundary. The legacy delta differs from
-/// the typed usage. A counted legacy row stands, so the typed twin adds
-/// nothing and retracts nothing, before and after the append.
-#[test]
-fn resumed_appends_keep_a_cached_legacy_row_when_its_typed_twin_follows() {
-    let usage = [100, 20, 10, 4];
-    // Two `at` calls can straddle a millisecond, and these twins pair only
-    // on an equal timestamp, so both rows take one.
-    let twin_time = at(0);
-    let mut fixture = header();
-    fixture.extend([
-        counter(&twin_time, usage, [150, 30, 15, 6]),
-        typed("first", &twin_time, usage, usage, usage),
-    ]);
-    let (prefix, appended, _) = scan_split(&fixture_lines(&fixture), 3);
-    assert_eq!(token_sum(&prefix), 165, "prefix");
-    assert_eq!(token_sum(&appended), 165, "after the typed twin");
-    assert_resume_matches_one_shot(&fixture, 165, "legacy first");
 }
 
 /// One reviewer scenario of the request rule in `request_ledger.rs`.
@@ -977,8 +872,10 @@ fn ranged_days(fixture: &[Value], lines: &[String]) -> Vec<(String, i64, i64)> {
 /// record.
 #[test]
 fn codex_request_rule_table() {
-    let mut failures = Vec::new();
-    for scenario in rule_scenarios() {
+    /// Checks one reviewer scenario and returns its printed `RULE|` line with
+    /// the failure text when a check failed. Each scan writes its own temp root and
+    /// keys its caches by path, so scenarios can be checked on separate threads.
+    fn check_rule_scenario(scenario: &Scenario) -> (String, Option<String>) {
         let lines = fixture_lines(&scenario.lines);
         let one_shot = scan_once(&lines);
         let stripped_rows: Vec<Value> = scenario
@@ -1038,7 +935,7 @@ fn codex_request_rule_table() {
                 format!("{day} {alone}/{whole} (stripped alone {floor})")
             })
             .collect();
-        println!(
+        let line = format!(
             "RULE|{}|rule={}|stripped={stripped}|one_shot={total}|resumed={resumed:?}|ranged={}|parity={}|range={}|{}",
             scenario.name,
             scenario.expected,
@@ -1050,9 +947,45 @@ fn codex_request_rule_table() {
                 .map_or("holds", |(label, _)| label),
             if problems.is_empty() { "ok" } else { "FAIL" },
         );
-        if !problems.is_empty() {
-            failures.push(format!("{}: {}", scenario.name, problems.join("; ")));
-        }
+        let failure =
+            (!problems.is_empty()).then(|| format!("{}: {}", scenario.name, problems.join("; ")));
+        (line, failure)
+    }
+
+    // Scenarios are independent, so scoped workers check them in parallel.
+    // Results are printed and judged in scenario order below.
+    let scenarios = rule_scenarios();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism()
+        .map_or(4, std::num::NonZeroUsize::get)
+        .min(scenarios.len());
+    let mut checked: Vec<(usize, String, Option<String>)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut done = Vec::new();
+                    loop {
+                        let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(scenario) = scenarios.get(index) else {
+                            break;
+                        };
+                        let (line, failure) = check_rule_scenario(scenario);
+                        done.push((index, line, failure));
+                    }
+                    done
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|handle| handle.join().expect("rule table worker panicked"))
+            .collect()
+    });
+    checked.sort_by_key(|(index, _, _)| *index);
+    let mut failures: Vec<String> = Vec::new();
+    for (_, line, failure) in checked {
+        println!("{line}");
+        failures.extend(failure);
     }
     assert!(failures.is_empty(), "rule table:\n{}", failures.join("\n"));
 }

@@ -21,7 +21,8 @@ impl QuotaInfo {
     /// Monthly used percentage, clamped to 0-100. Zero when the maximum is not
     /// a positive finite number, so a broken record never shows false usage.
     pub fn used_percent(&self) -> f64 {
-        if !(self.maximum.is_finite() && self.maximum > 0.0) || !self.used.is_finite() {
+        // 同时校验总额和用量，防止产生无效的使用百分比。
+        if !(self.maximum.is_finite() && self.maximum > 0.0 && self.used.is_finite()) {
             return 0.0;
         }
         ((self.used / self.maximum) * 100.0).clamp(0.0, 100.0)

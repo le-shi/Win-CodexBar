@@ -83,20 +83,25 @@ class DashboardQueriesTest(unittest.TestCase):
             json.loads(expanded[len('up{instance=~'):-1])
 
     def test_tables_keep_scrape_identity(self):
-        """同一地址在两个抓取任务中出现时，聚合、回退和表连接都要隔离。"""
-        for dashboard in self.dashboards.values():
-            tables = {p["id"]: p for p in dashboard["panels"]}
-            for pid in (17, 19):
-                for target in tables[pid]["targets"]:
-                    expr = target["expr"]
-                    self.assertIn("max by (job, instance)", expr)
-                    self.assertNotIn("or on(instance)", expr)
-                    self.assertIn('\"node\", \" / \", \"job\", \"instance\"', expr)
-                    self.assertIn("max by (node)", expr)
-                fields = tables[pid]["transformations"][-1]["options"]
-                self.assertIn("node", fields["renameByName"])
-            self.assertEqual(tables[17]["transformations"][0]["options"]["byField"], "node")
-            self.assertIn("or on(job, instance)", tables[17]["targets"][1]["expr"])
+        """同址的不同任务在趋势、明细和重置卡回退时都要能区分。"""
+        for language, dashboard in self.dashboards.items():
+            panels = {p["id"]: p for row in dashboard["panels"] for p in (row, *row.get("panels", []))}
+            with self.subTest(language=language):
+                for pid in (7, 8, 11, 12):
+                    for target in panels[pid]["targets"]:
+                        self.assertIn("{{job}} / {{instance}}", target["legendFormat"])
+                for pid in (10, 15, 16):
+                    for target in panels[pid]["targets"]:
+                        self.assertTrue(target["expr"].endswith(', "instance", " / ", "job", "instance")'))
+                # 表格保留采集标签，按合成的节点列连接，回退匹配也要带上采集任务。
+                self.assertEqual(panels[17]["transformations"][0]["options"]["byField"], "node")
+                self.assertIn("or on(job, instance)", panels[17]["targets"][1]["expr"])
+                for pid in (17, 19):
+                    for target in panels[pid]["targets"]:
+                        self.assertIn("max by (job, instance)", target["expr"])
+                    fields = panels[pid]["transformations"][-1]["options"]
+                    self.assertTrue(fields["excludeByName"]["job"])
+                    self.assertEqual(fields["indexByName"]["node"], 0)
 
     def test_subscription_table_only_shows_node_and_end(self):
         # 单查询直接整理节点和结束时间，不再连接开始时间或保留其列映射。
@@ -115,6 +120,25 @@ class DashboardQueriesTest(unittest.TestCase):
         self.assertNotIn("订阅开始时间", json.dumps(panel, ensure_ascii=False))
         self.assertNotIn("codexbar_subscription_start_timestamp_seconds", end_query)
         self.assertIn("登录记录可能滞后", panel["description"])
+
+    def test_node_tables_keep_jobs_sharing_an_instance_apart(self):
+        # 两个 job 共用同一 instance 时不能合并成一行：按 (job, instance) 聚合和匹配。
+        for language, dashboard in self.dashboards.items():
+            for panel in (panel for panel in dashboard["panels"] if panel["id"] in (17, 19)):
+                for target in panel["targets"]:
+                    with self.subTest(language=language, panel=panel["id"], ref=target["refId"]):
+                        expr = target["expr"]
+                        self.assertTrue(expr.startswith("label_join("))
+                        self.assertTrue(expr.endswith(', "node", " / ", "job", "instance")'))
+                        self.assertNotRegex(expr, r"by \(instance\)|on\(instance\)")
+                        self.assertIn("by (job, instance)", expr)
+                for step in panel["transformations"]:
+                    options = step["options"]
+                    if step["id"] == "joinByField":
+                        self.assertEqual(options["byField"], "node")
+                    if step["id"] == "organize":
+                        self.assertTrue(options["excludeByName"]["instance"])
+                        self.assertIn("node", options["renameByName"])
 
 
 class EnglishDashboardTest(unittest.TestCase):

@@ -75,6 +75,9 @@ export type { CostProvenance } from "../generated/CostProvenance";
 export type { CostCoverageCounts } from "../generated/CostCoverageCounts";
 export type { SpendTokenMix } from "../generated/SpendTokenMix";
 export type { SpendModelRow } from "../generated/SpendModelRow";
+export type { SpendModelCurrencyGroup } from "../generated/SpendModelCurrencyGroup";
+export type { SpendModelRankingRow } from "../generated/SpendModelRankingRow";
+export type { SpendModelShareBasis } from "../generated/SpendModelShareBasis";
 export type { SpendDailyPoint } from "../generated/SpendDailyPoint";
 export type { SpendActivityCell } from "../generated/SpendActivityCell";
 export type { ImportedSpendSource } from "../generated/ImportedSpendSource";
@@ -249,11 +252,6 @@ export type SettingsUpdate = Narrow<
   SettingsUpdateWire,
   Partial<NarrowedSettings> & {
     claudeSwapSource?: ClaudeSwapAccountSource;
-    /**
-     * Frontend-only: Rust's `SettingsUpdate` has no such field, so serde drops
-     * it and the returned snapshot keeps the saved colors.
-     */
-    providerAccentColors?: Record<string, string | null>;
   }
 >;
 
@@ -268,7 +266,7 @@ export type HttpServerSnapshot = Narrow<HttpServerSnapshotWire, { config: HttpSe
 type AssertAssignable<Narrowed extends Wire, Wire> = Narrowed;
 export type _SettingsWireChecks = [
   AssertAssignable<SettingsSnapshot, SettingsSnapshotWire>,
-  AssertAssignable<Omit<SettingsUpdate, "providerAccentColors">, SettingsUpdateWire>,
+  AssertAssignable<SettingsUpdate, SettingsUpdateWire>,
   AssertAssignable<NarrowedSettings, Pick<SettingsSnapshotWire, keyof NarrowedSettings>>,
   AssertAssignable<Partial<NarrowedSettings>, Pick<SettingsUpdateWire, keyof NarrowedSettings>>,
   // `claudeSwapSource` is narrowed on SettingsUpdate alone: pin its wire key and `string` type.

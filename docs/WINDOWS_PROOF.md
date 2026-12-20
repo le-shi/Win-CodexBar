@@ -133,7 +133,7 @@ await window.__TAURI_INTERNALS__.invoke('proof_activate_tray_item', { id: 'toggl
 
 ### Report a fixed system theme
 
-`CODEXBAR_PROOF_SYSTEM_THEME` makes the app report a fixed Windows app theme to `get_system_theme`. The `auto` theme in Settings then follows that value, so both directions can be proven without changing the real OS setting.
+`CODEXBAR_PROOF_SYSTEM_THEME` makes the app report a fixed Windows app theme to `get_system_theme`. Under the `auto` theme, the Settings window and the tray panel then follow that value, so both directions can be proven without changing the real OS setting.
 
 ```powershell
 $env:CODEXBAR_PROOF_SYSTEM_THEME = 'light'   # or 'dark'
@@ -191,6 +191,8 @@ Use CUA in every proof for what CDP can't see:
 
 Every native window stays DWM dark under every theme preference, including `light`, because each one is pinned Dark to prevent the theme flip. Only the page's `data-theme` turns light. So a light Settings run that reports `dwm_dark: true` is expected. It is a bug only if dark native chrome shows up in the screenshot.
 
+The tray panel flyout also follows its resolved theme natively. The shell sets it before each show (`reveal_tray_panel_window` on the first open, and again when the hidden panel is shown) and on live changes (`set_tray_panel_theme`): a light panel has the grey hairline border (`#8A8B8E`) and the `#DEDEE2` window fill, a dark one the Windows default border and the `#1C1C1E` fill, the same as the Settings window. Both keep the round corners.
+
 CDP screenshots are not proof.
 
 ## What to check after an install
@@ -201,7 +203,7 @@ Install the build, start **CodexBar**, and walk through this list.
 2. **Left-click the tray icon.** The tray panel flyout opens near the tray, on the monitor that holds the taskbar.
 3. **Right-click the tray icon.** The native menu opens. From top to bottom it has the account submenus (Codex, Claude Code and Grok), the provider status rows, **Refresh All**, **Pop Out Dashboard**, **Show Float Bar**, **Providers**, **Settings...**, **Check for Updates**, **About CodexBar** and **Quit**.
 4. **Settings.** Settings opens from the tray menu and from the gear in the tray panel. Every sidebar pane opens.
-5. **Theme.** In General, switch the theme between Automatic, Light and Dark. The open windows repaint. Automatic follows the Windows color mode.
+5. **Theme.** In General, switch the theme between Automatic, Light and Dark. The open windows repaint. Automatic follows the Windows color mode, in Settings and in the tray panel (both looks); the panel picks up a Windows change within about a second while it is open, and when it opens again.
 6. **Global shortcut.** In General > Keyboard, record a shortcut, for example `Ctrl+Shift+K`. The shortcut opens and closes the tray panel from any app.
 7. **Provider order.** Reorder providers in Settings, then restart the app. The tray panel and Settings keep the new order.
 8. **Reset countdown.** A card shows "Resets in" with a time. The text updates within a minute; the timer ticks every 30 seconds.
@@ -219,6 +221,27 @@ pnpm --dir apps/desktop-tauri run tauri:build
 ```
 
 `tauri:build` makes no installer. The release builder makes the Inno Setup installer, the portable binary and the CLI zip.
+
+## Windows VM on a Mac (Parallels)
+
+On a Mac with a Parallels Windows VM, `scripts/vm.sh` runs the Windows-only checks in the VM. You still edit and commit on the Mac. The VM is a real Windows desktop, so it can run `local-check -Slice ci`, debug builds, the tray, DPAPI and WebView2 paths, and the CUA loop. The VM needs Parallels Desktop Pro or Business, because those editions include `prlctl`.
+
+```bash
+scripts/vm.sh doctor        # host, VM and guest toolchain; prints a fix for each issue (--json too)
+scripts/vm.sh setup         # Git, VS Build Tools (C++), pinned Node and pnpm, Rust in the user profile; rerun-safe
+scripts/vm.sh setup-cua     # one time: cua-driver for the signed-in guest user
+git push -u origin HEAD     # the guest fetches from origin
+scripts/vm.sh sync          # check out the current branch in C:\dev\Win-CodexBar
+scripts/vm.sh check         # .\scripts\local-check.ps1 -Slice ci in the guest
+scripts/vm.sh build         # fresh debug desktop exe for the proof loop
+scripts/vm.sh run 'cargo test -p codexbar providers::claude'
+```
+
+- `setup` reads the pins from `scripts/circleci-pinned-rust.txt`, `scripts/circleci-pinned-node.txt` (zip SHA-256 checked) and `packageManager`. It refuses a Git or VS installer without a valid Authenticode signature and a rustup-init whose SHA-256 doesn't match the published one. It turns on Developer Mode so tests can create symlinks, and adds Defender exclusions for `C:\dev\cargo-target` and `C:\dev\Win-CodexBar` only.
+- Folder rights: `setup` first runs `scripts/vm/guest-lock.ps1`. It gives `C:\dev`, `C:\dev\sys` (installer downloads) and `C:\dev\tools` (Node, on the machine PATH) a fresh protected rights list: SYSTEM and Administrators full, Users read and run, owner Administrators. It then reads the list back and checks it. Nothing already in `sys` or `tools` is trusted: both are moved aside, deleted without following links (`rd /s`), and rebuilt empty on every run, so Node is reinstalled from its hash-checked zip each time. The signed-in user writes only the checkout, `C:\dev\cargo-target` and `C:\dev\tmp`. Scripts that run as SYSTEM travel through an `HKLM\SOFTWARE\WinCodexBarVM` registry key that only admins can write, and must match the Mac copy's SHA-256. The Git, VS and Node installers SYSTEM runs are downloaded into the locked `C:\dev\sys` and signature- or hash-checked. `push-file` copies as the signed-in user. Rust installs per user under `%USERPROFILE%\.cargo`.
+- Build commands run as the signed-in guest user at BelowNormal priority. They refuse while the FC Online window (class `FIFAKC`) is open; set `WCB_VM_IGNORE_GAME=1` to skip that check. Set `WCB_VM` when the VM isn't named `Windows 11`.
+- Cargo output goes to `C:\dev\cargo-target`. The VM disk file on the Mac grows with it, so `doctor` warns when the Mac has less than 60 GiB free.
+- A `prlctl exec` command line of about 4k characters or more hangs without an error. `vm.sh` sends longer guest scripts as a pushed file instead.
 
 ## Known limits
 
@@ -276,7 +299,7 @@ URL parameters:
 | `tab` | any settings tab id, or `providers:<id>` | `general` |
 | `fixture` | `default`, `two-codex-accounts`, `errors`, `empty`, `claude-plan-hidden`, `kpi-long-titles`, `codex-conversations`, `codex-conversations-private` | `default` |
 | `theme` | `dark`, `light`, `auto` (overrides the fixture) | fixture value |
-| `system` | `dark`, `light`: the Windows app theme that `get_system_theme` reports, which Settings follows under `auto` | `dark` |
+| `system` | `dark`, `light`: the Windows app theme that `get_system_theme` reports, which Settings and the tray panel follow under `auto` | `dark` |
 
 Example: `proof.html?window=settings&tab=providers:codex&fixture=two-codex-accounts`.
 
@@ -338,6 +361,7 @@ exception, or an unhandled backend command.
 | --- | --- |
 | `expectText` / `expectNoText` | page text (string or list), polled up to 8 s |
 | `expectSelector` | an element exists |
+| `expectInView` | the first match of `selector` lies inside the box of its closest `container` ancestor, such as a scroll container; prints both boxes |
 | `expectNoOverflow` | a selector's matches fit their boxes horizontally, so no text is clipped (wrapped text passes, `nowrap` + ellipsis fails) |
 | `expectTheme` | `<html data-theme>` |
 | `expectStyle` | `{ selector, property, value }`: the first match's computed style, polled |

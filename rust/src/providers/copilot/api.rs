@@ -253,6 +253,8 @@ struct CopilotUsageResponse {
     #[serde(default = "unknown_plan")]
     copilot_plan: String,
     #[serde(default)]
+    access_type_sku: Option<String>,
+    #[serde(default)]
     token_based_billing: bool,
     #[serde(default)]
     quota_reset_date: Option<String>,
@@ -297,6 +299,11 @@ fn snapshot_from_response_with_seat_entitlement(
     response: CopilotUsageResponse,
     seat_credit_entitlement: Option<f64>,
 ) -> Result<UsageSnapshot, ProviderError> {
+    if response.access_type_sku.as_deref() == Some("subscription_ended") {
+        return Err(ProviderError::Other(
+            "Copilot subscription ended".to_string(),
+        ));
+    }
     let reset = response
         .quota_reset_date
         .as_deref()
@@ -502,6 +509,7 @@ impl UsableQuota {
             description_is_detail: false,
             reset_regenerates: false,
             hidden_on_card: false,
+            is_placeholder: false,
             usage_known: true,
             quota_limit: None,
             quota_unit: None,
@@ -692,7 +700,9 @@ fn load_gh_cli_token(github_host: Option<&str>) -> Option<String> {
         .map(str::trim)
         .filter(|host| !host.is_empty())
         .unwrap_or(DEFAULT_GITHUB_HOST);
-    let mut command = Command::new("gh");
+    // Resolved to an absolute path: a bare `gh` would let the OS search the working directory first.
+    let gh = crate::host::helper_lookup::find_helper("gh")?;
+    let mut command = Command::new(gh);
     command.args(["auth", "token", "--hostname", host]);
     hide_windows_console(&mut command);
     let output = command.output().ok()?;
@@ -794,3 +804,218 @@ where
 #[cfg(test)]
 #[path = "api_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod gh_lookup_tests {
+    use super::load_gh_cli_token;
+    use std::ffi::OsStr;
+    use std::path::Path;
+
+    const MODE_ENV: &str = "CODEXBAR_COPILOT_GH_PROBE_MODE";
+    const DONE: &str = "CODEXBAR_COPILOT_GH_PROBE_DONE";
+    const HOST: &str = "ghe.example.test";
+
+    /// A fake gh that prints token-for-<hostname>, taken from the fourth argument of
+    /// "auth token --hostname <host>".
+    fn plant_fake_gh(dir: &Path) {
+        #[cfg(windows)]
+        {
+            std::fs::write(dir.join("gh.cmd"), "@echo off\r\necho token-for-%4\r\n").unwrap();
+        }
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let file = dir.join("gh");
+            std::fs::write(&file, "#!/bin/sh\necho \"token-for-$4\"\n").unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    /// Re-runs this test in a child whose PATH and working directory are set by the caller. The
+    /// child sees MODE_ENV, runs its own checks, and prints DONE.
+    fn run_probe_child(mode: &str, cwd: &Path, path_var: &OsStr) {
+        let test_name = std::thread::current()
+            .name()
+            .expect("test harness names this thread")
+            .to_string();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &test_name, "--nocapture", "--test-threads=1"])
+            .current_dir(cwd)
+            .env(MODE_ENV, mode)
+            .env("PATH", path_var)
+            .output()
+            .expect("spawn probe child");
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains(DONE),
+            "probe child failed\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn gh_token_comes_from_an_absolute_path_dir_with_the_hostname_and_a_relative_gh_is_ignored() {
+        match std::env::var(MODE_ENV).as_deref() {
+            Ok("absolute") => {
+                assert_eq!(
+                    load_gh_cli_token(Some(HOST)).as_deref(),
+                    Some("token-for-ghe.example.test"),
+                    "the hostname was not forwarded to gh"
+                );
+                println!("{DONE}");
+                return;
+            }
+            Ok("relative") => {
+                assert_eq!(
+                    load_gh_cli_token(Some(HOST)),
+                    None,
+                    "a relative PATH gh was run"
+                );
+                println!("{DONE}");
+                return;
+            }
+            _ => {}
+        }
+        // The fake gh sits in an absolute PATH directory; the working directory is empty.
+        let gh_dir = tempfile::tempdir().unwrap();
+        plant_fake_gh(gh_dir.path());
+        let empty_cwd = tempfile::tempdir().unwrap();
+        run_probe_child("absolute", empty_cwd.path(), gh_dir.path().as_os_str());
+        // A relative PATH entry (".") with a fake gh in the working directory must not run it.
+        let relative_cwd = tempfile::tempdir().unwrap();
+        plant_fake_gh(relative_cwd.path());
+        run_probe_child("relative", relative_cwd.path(), OsStr::new("."));
+    }
+}
+
+#[cfg(test)]
+mod properties {
+    use super::*;
+    use proptest::prelude::*;
+
+    /// A quota snapshot carrying only entitlement + remaining — the shape
+    /// GitHub sends for a measured quota lane, with no `percentRemaining`
+    /// shortcut so the percent is always derived.
+    fn snapshot(entitlement: f64, remaining: f64) -> QuotaSnapshot {
+        QuotaSnapshot {
+            entitlement: Some(entitlement),
+            remaining: Some(remaining),
+            percent_remaining: None,
+            quota_id: Some("premium_interactions".to_string()),
+            placeholder: false,
+            credits_used: None,
+        }
+    }
+
+    /// The used percent the code must report: `100 - remaining/entitlement*100`
+    /// floored at 0, in the same operation order as `to_rate_window`.
+    fn expected_used_percent(entitlement: f64, remaining: f64) -> f64 {
+        (100.0 - remaining / entitlement * 100.0).max(0.0)
+    }
+
+    fn derived_window(entitlement: f64, remaining: f64) -> RateWindow {
+        UsableQuota::from_snapshot("premium_interactions", snapshot(entitlement, remaining))
+            .expect("a positive entitlement with remaining is usable")
+            .to_rate_window(None)
+    }
+
+    fn limited_window(entitlement: f64, remaining: f64) -> RateWindow {
+        UsableQuota::from_limited(
+            CopilotQuotaKind::Premium,
+            "premium_interactions",
+            "Premium interactions",
+            Some(entitlement),
+            Some(remaining),
+        )
+        .expect("a positive entitlement is usable")
+        .to_rate_window(None)
+    }
+
+    /// Positive entitlements plus remaining values skewed negative — GitHub
+    /// reports over-budget seats with `remaining < 0`.
+    fn quota_amounts() -> impl Strategy<Value = (f64, f64)> {
+        (
+            (1u32..=100_000).prop_map(f64::from),
+            prop_oneof![
+                1 => (0u32..=100_000).prop_map(f64::from),
+                2 => (0u32..=200_000).prop_map(|v| -f64::from(v)),
+            ],
+        )
+    }
+
+    proptest! {
+        /// B284 (0.33.1): GitHub can report negative remaining quota on an
+        /// over-budget seat; the derived used percent must stay unclamped
+        /// above 100 instead of pinning to 100.
+        #[test]
+        fn snapshot_used_percent_is_unclamped((entitlement, remaining) in quota_amounts()) {
+            let window = derived_window(entitlement, remaining);
+            let expected = expected_used_percent(entitlement, remaining);
+            prop_assert_eq!(
+                window.used_percent,
+                expected,
+                "entitlement={} remaining={}",
+                entitlement,
+                remaining
+            );
+            prop_assert!(
+                window.used_percent >= 0.0,
+                "used percent {} < 0 for entitlement={} remaining={}",
+                window.used_percent,
+                entitlement,
+                remaining
+            );
+            if expected > 100.0 {
+                let description = format!("{expected:.0}% used");
+                prop_assert_eq!(
+                    window.reset_description.as_deref(),
+                    Some(description.as_str()),
+                    "entitlement={} remaining={}",
+                    entitlement,
+                    remaining
+                );
+            }
+        }
+
+        /// B284 (0.33.1): the limited-user quota lane derives its percent the
+        /// same unclamped way.
+        #[test]
+        fn limited_quota_used_percent_is_unclamped((entitlement, remaining) in quota_amounts()) {
+            let window = limited_window(entitlement, remaining);
+            let expected = expected_used_percent(entitlement, remaining);
+            prop_assert_eq!(
+                window.used_percent,
+                expected,
+                "entitlement={} remaining={}",
+                entitlement,
+                remaining
+            );
+            prop_assert!(
+                window.used_percent >= 0.0,
+                "used percent {} < 0 for entitlement={} remaining={}",
+                window.used_percent,
+                entitlement,
+                remaining
+            );
+        }
+
+        /// B284 (0.33.1): used percent is non-increasing in remaining quota —
+        /// more remaining can never read as more used.
+        #[test]
+        fn used_percent_non_increasing_in_remaining(
+            (entitlement, a, b) in (
+                (1u32..=100_000).prop_map(f64::from),
+                (-200_000i64..=300_000i64).prop_map(|v| v as f64),
+                (-200_000i64..=300_000i64).prop_map(|v| v as f64),
+            ),
+        ) {
+            let (r_lo, r_hi) = (a.min(b), a.max(b));
+            let lo = derived_window(entitlement, r_lo).used_percent;
+            let hi = derived_window(entitlement, r_hi).used_percent;
+            prop_assert!(
+                lo >= hi,
+                "remaining {r_lo} read {lo}% used but larger remaining {r_hi} read {hi}%"
+            );
+        }
+    }
+}

@@ -109,12 +109,12 @@ pub struct OAuthUsageResponse {
     #[serde(rename = "sevenDayOpus", alias = "seven_day_opus")]
     pub seven_day_opus: Option<UsageWindow>,
 
-    #[serde(
-        rename = "sevenDayDesign",
-        alias = "seven_day_design",
-        alias = "seven_day_oauth_apps"
-    )]
+    #[serde(rename = "sevenDayDesign", alias = "seven_day_design")]
     pub seven_day_design: Option<UsageWindow>,
+
+    /// Weekly fallback when `seven_day` is absent (upstream #4914).
+    #[serde(rename = "sevenDayOAuthApps", alias = "seven_day_oauth_apps")]
+    pub seven_day_oauth_apps: Option<UsageWindow>,
 
     #[serde(
         rename = "sevenDayRoutines",
@@ -130,6 +130,11 @@ pub struct OAuthUsageResponse {
     /// never by the quota windows.
     #[serde(default)]
     pub iguana_necktie: Option<serde_json::Value>,
+
+    /// Weekly product-share block. Display-only: read by `weekly_breakdown`,
+    /// never by the quota windows.
+    #[serde(default)]
+    pub seven_day_breakdown: Option<serde_json::Value>,
 
     /// Saved limit-reset block, present when the request opted in. Decoded
     /// leniently by `reset_credits` so a malformed block never hides usage.
@@ -164,6 +169,20 @@ struct UsageReply {
     status: reqwest::StatusCode,
     retry_after: Option<HeaderValue>,
     body: String,
+}
+
+/// Product-share rows for the OAuth snapshot. Shares need the weekly window of
+/// `seven_day` itself; the OAuth-apps fallback never borrows the combined shares.
+fn weekly_breakdown_rows(
+    response: &OAuthUsageResponse,
+    usage: &UsageSnapshot,
+) -> Vec<ProviderDisplayDetail> {
+    let weekly_shown = usage.secondary.is_some()
+        && response
+            .seven_day
+            .as_ref()
+            .is_some_and(|window| window.utilization.is_some());
+    super::weekly_breakdown::detail_rows(response.seven_day_breakdown.as_ref(), weekly_shown)
 }
 
 /// Display row for the promotional cloud-credits block, when present and valid.
@@ -651,8 +670,10 @@ impl ClaudeOAuthFetcher {
         {
             usage = usage.with_email(email);
         }
+        let breakdown_rows = weekly_breakdown_rows(&usage_response, &usage);
         let mut result = ProviderFetchResult::new(usage, "oauth")
-            .with_display_detail(cloud_credits_row(&usage_response, Utc::now()));
+            .with_display_detail(cloud_credits_row(&usage_response, Utc::now()))
+            .with_display_details(breakdown_rows);
         if let Some(item) = reset_credits_item(&usage_response, Utc::now()) {
             result = result.with_inventory_item(item);
         }
@@ -1040,11 +1061,17 @@ impl ClaudeOAuthFetcher {
         let mut usage = UsageSnapshot::new(primary);
 
         // Secondary: prefer limits[] weekly_all over legacy seven_day, which
-        // Anthropic can leave stale.
-        if let Some(weekly) =
-            super::scoped_weekly::weekly_all_window(&response.limits).or_else(|| {
+        // Anthropic can leave stale, then the OAuth-apps weekly lane.
+        if let Some(weekly) = super::scoped_weekly::weekly_all_window(&response.limits)
+            .or_else(|| {
                 response
                     .seven_day
+                    .as_ref()
+                    .and_then(|w| Self::to_rate_window(w, Some(10080)))
+            })
+            .or_else(|| {
+                response
+                    .seven_day_oauth_apps
                     .as_ref()
                     .and_then(|w| Self::to_rate_window(w, Some(10080)))
             })
@@ -1097,6 +1124,7 @@ impl ClaudeOAuthFetcher {
             usage = usage.with_login_method("Claude (OAuth)");
         }
 
+        super::weekly_only::hide_missing_session_row(&mut usage);
         usage
     }
 
@@ -1131,7 +1159,10 @@ impl Default for ClaudeOAuthFetcher {
 }
 
 /// Upstream #4480: a spend-only OAuth account's monthly cap becomes the
-/// primary meter. Returns the cost to attach, or `None` when not projected.
+/// primary meter. Upstream #5266: a spend-only account with no monthly cap
+/// (uncapped Enterprise) keeps its spend as a cost with `limit` 0 and the
+/// "This month" period, and no meter. Returns the cost to attach, or `None`
+/// when not projected.
 fn apply_spend_only_extra_usage(
     usage: &mut UsageSnapshot,
     response: &OAuthUsageResponse,
@@ -1142,14 +1173,20 @@ fn apply_spend_only_extra_usage(
     }
     // Extra usage amounts are reported in cents.
     let currency = extra.currency.clone().unwrap_or_else(|| "USD".to_string());
+    let Some(limit) = extra.monthly_limit else {
+        // Uncapped: only a spend-only account (no quota lane) reports this spend.
+        if spend_window::has_quota_lane(usage) {
+            return None;
+        }
+        let used = extra.used_credits?;
+        return Some(CostSnapshot::new(used / 100.0, currency, "This month").with_limit(0.0));
+    };
     let mut cost = CostSnapshot::new(
         extra.used_credits.unwrap_or(0.0) / 100.0,
         currency,
         "Monthly",
-    );
-    if let Some(limit) = extra.monthly_limit {
-        cost = cost.with_limit(limit / 100.0);
-    }
+    )
+    .with_limit(limit / 100.0);
     spend_window::project_spend_only(usage, &mut cost).then_some(cost)
 }
 
